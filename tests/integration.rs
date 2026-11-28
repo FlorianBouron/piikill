@@ -306,6 +306,36 @@ fn custom_rule_matching_empty_terminates() {
 }
 
 #[test]
+fn custom_rule_matches_marker_text_before_escaping() {
+    let env = TestEnv::new();
+    write_config(&env, "[custom_rules]\nbracketed = \"^⟦[a-z]+⟧$\"\n");
+    let original = "⟦secret⟧\n";
+
+    let (scrubbed, code) = env.run(&["scrub"], Some(original));
+    assert_eq!(code, 0, "scrub exit code");
+    assert_eq!(scrubbed, "[BRACKETED_1]\n");
+
+    let (restored, code) = env.run(&["restore"], Some(&scrubbed));
+    assert_eq!(code, 0, "restore exit code");
+    assert_eq!(restored, original, "custom value must be saved unescaped");
+}
+
+#[test]
+fn broad_custom_rule_saves_marker_text_without_escape_doubling() {
+    let env = TestEnv::new();
+    write_config(&env, "[custom_rules]\neverything = \".+\"\n");
+    let original = "⟦secret⟧\n";
+
+    let (scrubbed, code) = env.run(&["scrub"], Some(original));
+    assert_eq!(code, 0, "scrub exit code");
+    assert_eq!(scrubbed, "[EVERYTHING_1]\n");
+
+    let (restored, code) = env.run(&["restore"], Some(&scrubbed));
+    assert_eq!(code, 0, "restore exit code");
+    assert_eq!(restored, original, "restored value must not gain an extra opener");
+}
+
+#[test]
 fn exec_preserves_crlf_and_unterminated_last_line() {
     let env = TestEnv::new();
     let output = env
