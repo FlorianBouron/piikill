@@ -233,9 +233,14 @@ impl Scrubber {
         while let Some(caps) = rule.regex.captures_at(text, pos) {
             let whole = caps.get(0).expect("capture 0");
             if whole.as_str().is_empty() {
-                // Empty matches can never be tokenized and would loop
-                // forever at end-of-text.
-                break;
+                // Empty matches can never be tokenized. Skip past them, but
+                // stop at end-of-text where rescanning would return the same
+                // empty match forever.
+                if whole.start() >= text.len() {
+                    break;
+                }
+                pos = Self::next_boundary(text, whole.start());
+                continue;
             }
             let span = rule.capture.and_then(|i| caps.get(i)).unwrap_or(whole);
             let value = span.as_str();
@@ -317,9 +322,14 @@ impl Scrubber {
             while let Some(caps) = rule.regex.captures_at(text, pos) {
                 let whole = caps.get(0).expect("capture 0");
                 if whole.as_str().is_empty() {
-                    // Empty matches can never be tokenized and would loop
-                    // forever at end-of-text (e.g. custom rule `.*`).
-                    break;
+                    // Empty matches can never be tokenized. Skip past them,
+                    // but stop at end-of-text where rescanning would return
+                    // the same empty match forever (e.g. custom rule `.*`).
+                    if whole.start() >= text.len() {
+                        break;
+                    }
+                    pos = Self::next_boundary(text, whole.start());
+                    continue;
                 }
                 let span = rule.capture.and_then(|i| caps.get(i)).unwrap_or(whole);
                 let value = span.as_str();
@@ -757,6 +767,22 @@ mod tests {
         assert_eq!(out, "[EVERYTHING_1]");
         // Empty-only line terminates with no output change.
         assert_eq!(scrub(&config, "\n"), "\n");
+    }
+
+    #[test]
+    fn optional_custom_rule_still_finds_later_matches() {
+        // An optional group matches empty at the start of the line; the scan
+        // must skip past it and still tokenize the real value later.
+        let mut config = Config::default();
+        config
+            .custom_rules
+            .rules
+            .insert("cust_id".to_string(), "(?:CUST-[0-9]{6})?".to_string());
+        let out = scrub(&config, "customer CUST-123456");
+        assert!(out.contains("[CUST_ID_1]"), "{out}");
+        assert!(!out.contains("CUST-123456"), "{out}");
+        // A line with no real value passes through unchanged.
+        assert_eq!(scrub(&config, "nothing here"), "nothing here");
     }
 
     #[test]
