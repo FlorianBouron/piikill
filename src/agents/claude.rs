@@ -113,20 +113,22 @@ pub fn unpatch_settings(settings_path: &Path) -> Result<bool> {
     let Some(pre_tool_use) = hooks.get_mut("PreToolUse").and_then(Value::as_array_mut) else {
         return Ok(false);
     };
-    let before = pre_tool_use.len();
-    pre_tool_use.retain(|entry| {
-        !entry
-            .get("hooks")
-            .and_then(Value::as_array)
-            .is_some_and(|hook_list| {
-                hook_list.iter().any(|hook| {
-                    hook.get("command")
-                        .and_then(Value::as_str)
-                        .is_some_and(|c| c.trim_start().starts_with(HOOK_ENTRY))
-                })
-            })
+    let mut changed = false;
+    pre_tool_use.retain_mut(|entry| {
+        let Some(hook_list) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let before = hook_list.len();
+        hook_list.retain(|hook| {
+            !hook.get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.trim_start().starts_with(HOOK_ENTRY))
+        });
+        let removed = hook_list.len() != before;
+        changed |= removed;
+        !(removed && hook_list.is_empty())
     });
-    if pre_tool_use.len() == before {
+    if !changed {
         return Ok(false);
     }
     if pre_tool_use.is_empty() {
@@ -165,8 +167,12 @@ pub fn uninstall(home: &Path, project: &Path, global: bool) -> Result<String> {
     if unpatch_settings(&locs.settings)? {
         parts.push("hook");
     }
-    // PIIKILL.md is wholly ours; remove_marked_block deletes it when empty.
-    if remove_marked_block(&locs.piikill_md)? {
+    // Codex shares this instruction file in project scope (and may have its
+    // own global copy). Keep it while its AGENTS.md block is still installed.
+    let codex_locs = super::codex::locations(home, project, global);
+    let codex_still_uses_instructions = locs.piikill_md == codex_locs.piikill_md
+        && super::codex::has_instructions(home, project, global);
+    if !codex_still_uses_instructions && remove_marked_block(&locs.piikill_md)? {
         parts.push("PIIKILL.md");
     }
     if remove_marked_block(&locs.claude_md)? {
@@ -199,6 +205,11 @@ pub fn inspect(home: &Path, project: &Path, global: bool) -> ClaudeStatus {
         piikill_md: super::has_marked_block(&locs.piikill_md),
         claude_md_ref: super::has_marked_block(&locs.claude_md),
     }
+}
+
+pub fn uses_instructions(home: &Path, project: &Path, global: bool) -> bool {
+    let status = inspect(home, project, global);
+    status.hook || status.claude_md_ref
 }
 
 pub fn status(home: &Path, project: &Path, global: bool) -> Status {

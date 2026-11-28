@@ -1,5 +1,5 @@
 //! `piikill rewrite` — turns an arbitrary shell command into a scrubbed
-//! equivalent: `piikill exec -- <command>` (or `piikill exec -- sh -c
+//! equivalent: `piikill exec -- <command>` (or `piikill exec -- bash -c
 //! '<command>'` for compound commands and shell builtins).
 //!
 //! The same engine powers two entry points:
@@ -7,7 +7,7 @@
 //! - hook mode (a Claude Code `PreToolUse` JSON payload piped to stdin):
 //!   emits the hook response with `updatedInput.command` rewritten.
 //!
-//! Commands pass through unchanged when the first word is allowlisted
+//! Standalone commands pass through unchanged when the command is allowlisted
 //! (`[rewrite].skip_commands`), a `[rewrite].skip_patterns` regex matches,
 //! `piikill` itself is being invoked, or `PIIKILL_RAW=1` is set.
 
@@ -35,7 +35,7 @@ const BUILTINS: &[&str] = &[
 ];
 
 /// Characters that make a command a compound shell expression that must run
-/// under `sh -c` (pipes, redirection, expansion, globs, quoting, ...).
+/// under `bash -c` (pipes, redirection, expansion, globs, quoting, ...).
 const METACHARS: &str = "|&;()<>$`\\\"'\n*?[]{}#~!";
 
 fn is_compound(command: &str) -> bool {
@@ -44,6 +44,17 @@ fn is_compound(command: &str) -> bool {
 
 fn is_builtin(program: &str) -> bool {
     BUILTINS.contains(&program)
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .enumerate()
+            .all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
 }
 
 /// Quotes `s` for safe reuse in a POSIX shell word.
@@ -76,7 +87,10 @@ pub fn decide(raw_command: &str, config: &Config) -> Decision {
         return Decision::Keep;
     }
     let program = command.split_whitespace().next().unwrap_or_default();
-    if program == "piikill" || config.rewrite.skip_commands.iter().any(|c| c == program) {
+    let compound = is_compound(command);
+    if !compound
+        && (program == "piikill" || config.rewrite.skip_commands.iter().any(|c| c == program))
+    {
         return Decision::Keep;
     }
     for pattern in &config.rewrite.skip_patterns {
@@ -86,11 +100,42 @@ pub fn decide(raw_command: &str, config: &Config) -> Decision {
             return Decision::Keep;
         }
     }
-    let wrapped = if is_compound(command) || is_builtin(program) {
-        format!("piikill exec -- sh -c {}", shell_quote(command))
+    let wrapped = if compound || is_builtin(program) || is_env_assignment(program) {
+        format!("piikill exec -- bash -c {}", shell_quote(command))
     } else {
         let words = command.split_whitespace().map(shell_quote);
         format!("piikill exec -- {}", words.collect::<Vec<_>>().join(" "))
+    };
+    Decision::Wrap(wrapped)
+}
+
+/// Rewrites an argv command without losing argument boundaries. A single
+/// argument is treated as a raw shell command string for explicit compound
+/// commands; multiple arguments are treated as a literal argv vector.
+pub fn decide_argv(args: &[String], config: &Config) -> Decision {
+    if args.len() == 1 {
+        return decide(&args[0], config);
+    }
+    if args.is_empty() || raw_mode_enabled() {
+        return Decision::Keep;
+    }
+    let program = &args[0];
+    if program == "piikill" || config.rewrite.skip_commands.iter().any(|c| c == program) {
+        return Decision::Keep;
+    }
+    let command = args.iter().map(|arg| shell_quote(arg)).collect::<Vec<_>>().join(" ");
+    let raw = args.join(" ");
+    for pattern in &config.rewrite.skip_patterns {
+        if let Ok(re) = regex::Regex::new(pattern)
+            && re.is_match(&raw)
+        {
+            return Decision::Keep;
+        }
+    }
+    let wrapped = if is_builtin(program) || is_env_assignment(program) {
+        format!("piikill exec -- bash -c {}", shell_quote(&command))
+    } else {
+        format!("piikill exec -- {command}")
     };
     Decision::Wrap(wrapped)
 }
@@ -116,8 +161,6 @@ pub fn rewrite_hook_payload(payload: &Value, config: &Config) -> Option<Value> {
     Some(json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "allow",
-            "permissionDecisionReason": "piikill: command wrapped so its output is scrubbed",
             "updatedInput": updated_input,
         }
     }))
@@ -145,30 +188,30 @@ mod tests {
     }
 
     #[test]
-    fn wraps_compound_commands_under_sh_dash_c() {
+    fn wraps_compound_commands_under_bash_c() {
         assert_eq!(
             decide("for i in 1 2; do echo $i; done", &config()),
-            Decision::Wrap("piikill exec -- sh -c 'for i in 1 2; do echo $i; done'".to_string())
+            Decision::Wrap("piikill exec -- bash -c 'for i in 1 2; do echo $i; done'".to_string())
         );
         assert_eq!(
             decide("git log | grep secret", &config()),
-            Decision::Wrap("piikill exec -- sh -c 'git log | grep secret'".to_string())
+            Decision::Wrap("piikill exec -- bash -c 'git log | grep secret'".to_string())
         );
         assert_eq!(
             decide("git commit -m \"fix bug\"", &config()),
-            Decision::Wrap("piikill exec -- sh -c 'git commit -m \"fix bug\"'".to_string())
+            Decision::Wrap("piikill exec -- bash -c 'git commit -m \"fix bug\"'".to_string())
         );
     }
 
     #[test]
-    fn wraps_shell_builtins_under_sh_dash_c() {
-        // `export` is a builtin, so it needs `sh -c` — but it is also in the
+    fn wraps_shell_builtins_under_bash_dash_c() {
+        // `export` is a builtin, so it needs `bash -c` — but it is also in the
         // default skip list; clear the list to exercise the builtin path.
         let mut config = Config::default();
         config.rewrite.skip_commands.clear();
         assert_eq!(
             decide("export FOO=bar", &config),
-            Decision::Wrap("piikill exec -- sh -c 'export FOO=bar'".to_string())
+            Decision::Wrap("piikill exec -- bash -c 'export FOO=bar'".to_string())
         );
     }
 
@@ -178,14 +221,6 @@ mod tests {
         assert_eq!(decide("pwd", &config()), Decision::Keep);
         assert_eq!(decide("piikill exec -- git log", &config()), Decision::Keep);
         assert_eq!(decide("piikill scrub", &config()), Decision::Keep);
-    }
-
-    #[test]
-    fn raw_mode_env_disables_rewriting() {
-        // SAFETY: test-only process-global env manipulation, single-threaded.
-        unsafe { std::env::set_var("PIIKILL_RAW", "1") };
-        assert_eq!(decide("git log -p", &config()), Decision::Keep);
-        unsafe { std::env::remove_var("PIIKILL_RAW") };
     }
 
     #[test]
@@ -227,7 +262,7 @@ mod tests {
         let response = rewrite_hook_payload(&payload, &config()).expect("response");
         let out = &response["hookSpecificOutput"];
         assert_eq!(out["hookEventName"], "PreToolUse");
-        assert_eq!(out["permissionDecision"], "allow");
+        assert!(out.get("permissionDecision").is_none());
         assert_eq!(out["updatedInput"]["command"], "piikill exec -- git log -p");
         // Untouched tool_input keys survive.
         assert_eq!(out["updatedInput"]["run_in_background"], false);

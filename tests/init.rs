@@ -205,8 +205,8 @@ fn rewrite_wraps_simple_and_compound_commands() {
     assert_eq!(code, 0);
     assert_eq!(out.trim(), "piikill exec -- git log -p");
 
-    let (out, _, _) = env.run(&["rewrite", "for", "i", "in", "1", "2;", "do", "echo", "$i;", "done"]);
-    assert_eq!(out.trim(), "piikill exec -- sh -c 'for i in 1 2; do echo $i; done'");
+    let (out, _, _) = env.run(&["rewrite", "for i in 1 2; do echo $i; done"]);
+    assert_eq!(out.trim(), "piikill exec -- bash -c 'for i in 1 2; do echo $i; done'");
 }
 
 #[test]
@@ -265,7 +265,7 @@ fn rewrite_hook_mode_rewrites_bash_payload() {
         serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).expect("hook json");
     let out = &response["hookSpecificOutput"];
     assert_eq!(out["hookEventName"], "PreToolUse");
-    assert_eq!(out["permissionDecision"], "allow");
+    assert!(out.get("permissionDecision").is_none());
     assert_eq!(out["updatedInput"]["command"], "piikill exec -- git log -p");
     assert_eq!(out["updatedInput"]["timeout"], 120, "other tool_input keys survive");
 }

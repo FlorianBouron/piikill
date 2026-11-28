@@ -71,7 +71,13 @@ fn uninstall(
     let md = gemini_md(home, project, global);
     let rules_path = project.join(rules_file(rules_name));
     let mut parts = Vec::new();
-    if remove_marked_block(&md)? {
+    let sibling = if rules_name == "piikill-rules.md" {
+        "antigravity-piikill-rules.md"
+    } else {
+        "piikill-rules.md"
+    };
+    let sibling_installed = project.join(rules_file(sibling)).exists();
+    if !sibling_installed && remove_marked_block(&md)? {
         parts.push("GEMINI.md block");
     }
     if remove_file_if_exists(&rules_path)? {

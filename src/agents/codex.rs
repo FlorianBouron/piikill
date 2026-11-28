@@ -54,10 +54,20 @@ pub fn uninstall(home: &Path, project: &Path, global: bool) -> Result<String> {
     if remove_marked_block(&locs.agents_md)? {
         parts.push("AGENTS.md block");
     }
-    if remove_marked_block(&locs.piikill_md)? {
+    let claude_locs = super::claude::locations(home, project, global);
+    let claude_still_uses_instructions = locs.piikill_md == claude_locs.piikill_md
+        && super::claude::uses_instructions(home, project, global);
+    if !claude_still_uses_instructions
+        && remove_marked_block(&locs.piikill_md)?
+    {
         parts.push("PIIKILL.md");
     }
     Ok(parts.join(", "))
+}
+
+pub fn has_instructions(home: &Path, project: &Path, global: bool) -> bool {
+    let locs = locations(home, project, global);
+    super::has_marked_block(&locs.agents_md)
 }
 
 pub fn status(home: &Path, project: &Path, global: bool) -> Status {

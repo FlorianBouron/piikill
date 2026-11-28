@@ -99,7 +99,7 @@ pub enum Command {
     /// response with `updatedInput.command` rewritten (fail-open on anything
     /// unexpected).
     Rewrite {
-        /// The raw command (joined with spaces).
+        /// Command arguments; pass one quoted argument for raw shell syntax.
         #[arg(
             trailing_var_arg = true,
             value_name = "COMMAND [ARGS...]",

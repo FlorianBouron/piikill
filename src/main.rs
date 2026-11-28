@@ -130,8 +130,15 @@ fn run_rewrite(args: Vec<String>) -> Result<()> {
     let config = load_config()?;
     if !args.is_empty() {
         // Argv mode: print the (possibly rewritten) command for the caller.
-        let raw = args.join(" ");
-        let rewritten = match rewrite::decide(&raw, &config) {
+        let raw = if args.len() == 1 {
+            args[0].clone()
+        } else {
+            args.iter()
+                .map(|arg| rewrite::shell_quote(arg))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let rewritten = match rewrite::decide_argv(&args, &config) {
             rewrite::Decision::Wrap(command) => command,
             rewrite::Decision::Keep => raw,
         };

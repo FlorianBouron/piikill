@@ -74,11 +74,12 @@ The hook helper. In argv mode it prints the scrubbed equivalent of a command:
 
 ```sh
 piikill rewrite git push origin main   # -> piikill exec -- git push origin main
-piikill rewrite "for i in 1 2; do echo $i; done"
-# -> piikill exec -- sh -c 'for i in 1 2; do echo $i; done'
+piikill rewrite touch 'a b'           # -> piikill exec -- touch 'a b'
+piikill rewrite 'for i in 1 2; do echo $i; done'
+# -> piikill exec -- bash -c 'for i in 1 2; do echo $i; done'
 ```
 
-Shell builtins and compound commands are wrapped under `sh -c`; `cd`/`pwd`-style
+Shell builtins and compound commands are wrapped under `bash -c`; `cd`/`pwd`-style
 commands (`[rewrite].skip_commands`) pass through, as does anything when
 `PIIKILL_RAW=1` is set — the escape hatch for when you need unsanitized output.
 

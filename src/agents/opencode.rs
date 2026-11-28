@@ -27,14 +27,14 @@ const PLUGIN_SOURCE: &str = r#"// piikill — installed by `piikill init`.
 declare const Bun: {
   spawnSync: (
     cmd: string[],
-    opts: { input: string; stdout: string; stderr: string },
-  ) => { exitCode: number; stdout: ArrayBuffer };
+    opts: { stdin: Uint8Array; stdout: string; stderr: string },
+  ) => { exitCode: number; stdout: Uint8Array };
 };
 
 const scrub = (text: string): string => {
   try {
     const proc = Bun.spawnSync(["piikill", "scrub"], {
-      input: text,
+      stdin: new TextEncoder().encode(text),
       stdout: "pipe",
       stderr: "pipe",
     });

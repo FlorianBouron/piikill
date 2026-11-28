@@ -108,7 +108,11 @@ pub fn has_marked_block(path: &Path) -> bool {
 /// Inserts or replaces a marker block in `path`, creating the file if needed.
 /// Returns `true` when the file changed.
 pub fn inject_marked_block(path: &Path, content: &str) -> Result<bool> {
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.into()),
+    };
     let block = format!("{MARKER_START}\n{content}\n{MARKER_END}");
     let new_text = match find_block(&existing) {
         Some((start, end)) => {
