@@ -316,7 +316,7 @@ fn rewrite_round_trips_through_exec() {
     let (rewritten, _, code) = env.run(&["rewrite", "echo", "mail alice@acme.com"]);
     assert_eq!(code, 0);
     let rewritten = rewritten.trim().to_string();
-    assert_eq!(rewritten, "piikill exec -- echo mail alice@acme.com");
+    assert_eq!(rewritten, "piikill exec -- echo 'mail alice@acme.com'");
 
     // Feed the rewritten command to a real shell: echo is wrapped directly.
     // The rewritten command refers to `piikill` by name, so put the built

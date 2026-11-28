@@ -25,6 +25,14 @@ fn rules_file(kind: &str) -> PathBuf {
         .join(kind)
 }
 
+fn scope_marker(project: &Path, agent: &str, global: bool) -> PathBuf {
+    let scope = if global { "global" } else { "project" };
+    project
+        .join(".agents")
+        .join("rules")
+        .join(format!(".piikill-scope-{agent}-{scope}"))
+}
+
 pub fn install_gemini(home: &Path, project: &Path, global: bool) -> Result<String> {
     install(home, project, global, "piikill-rules.md")
 }
@@ -51,6 +59,12 @@ fn install(
         super::write_file(&rules_path, &rules_body)?;
         parts.push(rules_name);
     }
+    let agent = if rules_name == "piikill-rules.md" {
+        "gemini"
+    } else {
+        "antigravity"
+    };
+    super::write_file(&scope_marker(project, agent, global), "")?;
     Ok(parts.join(", "))
 }
 
@@ -71,16 +85,18 @@ fn uninstall(
     let md = gemini_md(home, project, global);
     let rules_path = project.join(rules_file(rules_name));
     let mut parts = Vec::new();
-    let sibling = if rules_name == "piikill-rules.md" {
-        "antigravity-piikill-rules.md"
+    let (agent, sibling) = if rules_name == "piikill-rules.md" {
+        ("gemini", "antigravity")
     } else {
-        "piikill-rules.md"
+        ("antigravity", "gemini")
     };
-    let sibling_installed = project.join(rules_file(sibling)).exists();
+    remove_file_if_exists(&scope_marker(project, agent, global))?;
+    let sibling_installed = scope_marker(project, sibling, global).exists();
+    let other_scope_installed = scope_marker(project, agent, !global).exists();
     if !sibling_installed && remove_marked_block(&md)? {
         parts.push("GEMINI.md block");
     }
-    if remove_file_if_exists(&rules_path)? {
+    if !other_scope_installed && remove_file_if_exists(&rules_path)? {
         parts.push(rules_name);
     }
     Ok(parts.join(", "))
@@ -158,5 +174,53 @@ mod tests {
         install_gemini(&home, &project, false).expect("install");
         uninstall_gemini(&home, &project, false).expect("uninstall");
         assert!(matches!(status_gemini(&home, &project, false), Status::Missing));
+    }
+
+    #[test]
+    fn global_uninstall_ignores_local_sibling_install() {
+        let (_dir, home, project) = setup();
+        install_gemini(&home, &project, true).expect("global Gemini install");
+        install_antigravity(&home, &project, false).expect("local Antigravity install");
+
+        uninstall_gemini(&home, &project, true).expect("global Gemini uninstall");
+
+        assert!(!crate::agents::has_marked_block(
+            &home.join(".gemini").join("GEMINI.md")
+        ));
+        assert!(crate::agents::has_marked_block(&project.join("GEMINI.md")));
+        assert!(project
+            .join(".agents")
+            .join("rules")
+            .join("antigravity-piikill-rules.md")
+            .exists());
+    }
+
+    #[test]
+    fn same_scope_sibling_keeps_shared_instructions_until_its_uninstall() {
+        let (_dir, home, project) = setup();
+        install_gemini(&home, &project, false).expect("Gemini install");
+        install_antigravity(&home, &project, false).expect("Antigravity install");
+
+        uninstall_gemini(&home, &project, false).expect("Gemini uninstall");
+        assert!(crate::agents::has_marked_block(&project.join("GEMINI.md")));
+
+        uninstall_antigravity(&home, &project, false).expect("Antigravity uninstall");
+        assert!(!crate::agents::has_marked_block(&project.join("GEMINI.md")));
+    }
+
+    #[test]
+    fn one_scope_keeps_rules_used_by_the_other_scope() {
+        let (_dir, home, project) = setup();
+        install_gemini(&home, &project, true).expect("global Gemini install");
+        install_gemini(&home, &project, false).expect("project Gemini install");
+
+        uninstall_gemini(&home, &project, true).expect("global Gemini uninstall");
+
+        assert!(project
+            .join(".agents")
+            .join("rules")
+            .join("piikill-rules.md")
+            .exists());
+        assert!(scope_marker(&project, "gemini", false).exists());
     }
 }

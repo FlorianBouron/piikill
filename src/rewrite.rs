@@ -42,6 +42,64 @@ fn is_compound(command: &str) -> bool {
     command.chars().any(|c| METACHARS.contains(c))
 }
 
+/// Returns whether a command contains a top-level shell control operator.
+/// Quotes, expansions, and grouped subshell expressions don't by themselves
+/// make a command chain, so allowlisted standalone commands can stay in the
+/// caller's shell even when their arguments need shell syntax.
+fn has_command_chain(command: &str) -> bool {
+    let chars = command.chars().collect::<Vec<_>>();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+
+    for (i, &c) in chars.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+                continue;
+            }
+            Some('"') => {
+                if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    quote = None;
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            continue;
+        }
+        match c {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            ';' | '|' | '\n' | '\r' if paren_depth == 0 => return true,
+            '&' if paren_depth == 0 => {
+                let previous = i.checked_sub(1).and_then(|index| chars.get(index));
+                let next = chars.get(i + 1);
+                if previous != Some(&'>') && next != Some(&'>') {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn is_builtin(program: &str) -> bool {
     BUILTINS.contains(&program)
 }
@@ -88,7 +146,7 @@ pub fn decide(raw_command: &str, config: &Config) -> Decision {
     }
     let program = command.split_whitespace().next().unwrap_or_default();
     let compound = is_compound(command);
-    if !compound
+    if !has_command_chain(command)
         && (program == "piikill" || config.rewrite.skip_commands.iter().any(|c| c == program))
     {
         return Decision::Keep;
@@ -218,9 +276,19 @@ mod tests {
     #[test]
     fn skips_allowlisted_and_piikill_commands() {
         assert_eq!(decide("cd /tmp", &config()), Decision::Keep);
+        assert_eq!(decide("cd '/tmp/my repo'", &config()), Decision::Keep);
+        assert_eq!(decide("cd ~/my-repo", &config()), Decision::Keep);
         assert_eq!(decide("pwd", &config()), Decision::Keep);
         assert_eq!(decide("piikill exec -- git log", &config()), Decision::Keep);
         assert_eq!(decide("piikill scrub", &config()), Decision::Keep);
+        assert!(matches!(
+            decide("cd /repo && cat .env", &config()),
+            Decision::Wrap(_)
+        ));
+        assert!(matches!(
+            decide("piikill scrub && cat .env", &config()),
+            Decision::Wrap(_)
+        ));
     }
 
     #[test]
