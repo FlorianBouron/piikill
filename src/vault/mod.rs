@@ -380,10 +380,10 @@ fn keyed_hash(key: &[u8], raw: &str) -> Vec<u8> {
 
 /// Replaces `[KIND_n]` tokens in `text` with their original values.
 ///
-/// Escaped literals are decoded in the same left-to-right scan so decrypted
-/// values are inserted verbatim and never re-processed:
-/// - `⟦T=X_n=⟧` was a literal `[X_n]` in the scrub input,
-/// - `⟦M=X_n=⟧` was a literal `⟦X_n⟧` in the scrub input.
+/// Escapes introduced by scrubbing are decoded in the same left-to-right
+/// scan, and decrypted values are inserted verbatim (never re-processed):
+/// - `⟦⟦` was a literal `⟦` in the scrub input (doubled by the scrubber),
+/// - `⟦T=X_n=⟧` was a literal `[X_n]` in the scrub input.
 ///
 /// Unmapped, expired or non-pseudonymized tokens (e.g. `[REDACTED]`,
 /// `[EMAIL:a1b2c3]`) are left untouched.
@@ -391,7 +391,8 @@ pub fn restore_text(vault: &Vault, text: &str) -> Result<String, VaultError> {
     static COMBINED_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let combined = COMBINED_RE.get_or_init(|| {
         Regex::new(concat!(
-            r"⟦(?<kind>[TM])=(?<elabel>[A-Z][A-Z0-9_]*)_(?<eidx>[0-9]+)=⟧",
+            r"⟦⟦",
+            r"|⟦(?<kind>T)=(?<elabel>[A-Z][A-Z0-9_]*)_(?<eidx>[0-9]+)=⟧",
             r"|\[(?<rlabel>[A-Z][A-Z0-9_]*)_(?<ridx>[0-9]+)\]"
         ))
         .expect("valid restore regex")
@@ -401,8 +402,11 @@ pub fn restore_text(vault: &Vault, text: &str) -> Result<String, VaultError> {
     for caps in combined.captures_iter(text) {
         let whole = caps.get(0).expect("capture 0");
         out.push_str(&text[last..whole.start()]);
-        if let Some(kind) = caps.name("kind") {
-            // Escaped literal from the scrub input: decode verbatim.
+        if whole.as_str() == "⟦⟦" {
+            // Doubled literal escape marker: half of it.
+            out.push('⟦');
+        } else if caps.name("kind").is_some() {
+            // Tagged literal from the scrub input: decode verbatim.
             let label = caps
                 .name("elabel")
                 .map(|m| m.as_str())
@@ -411,10 +415,7 @@ pub fn restore_text(vault: &Vault, text: &str) -> Result<String, VaultError> {
                 .name("eidx")
                 .map(|m| m.as_str())
                 .expect("eidx is a named group");
-            match kind.as_str() {
-                "T" => out.push_str(&format!("[{label}_{idx}]")),
-                _ => out.push_str(&format!("⟦{label}_{idx}⟧")),
-            }
+            out.push_str(&format!("[{label}_{idx}]"));
         } else {
             let label = caps
                 .name("rlabel")
@@ -554,20 +555,52 @@ mod tests {
     fn restore_unescapes_preexisting_tokens() {
         let (_dir, vault) = temp_vault(24);
         // Scrub output where the input already contained `[EMAIL_1]`:
-        // it was escaped as `⟦T=EMAIL_1=⟧`, and the real email got `[EMAIL_1]`.
+        // it was tagged `⟦T=EMAIL_1=⟧`, and the real email got `[EMAIL_1]`.
         vault.get_or_insert("EMAIL", "alice@acme.com").unwrap();
         let scrub_output = "⟦T=EMAIL_1=⟧ [EMAIL_1]";
         assert_eq!(
             restore_text(&vault, scrub_output).unwrap(),
             "[EMAIL_1] alice@acme.com"
         );
-        // Pre-existing `⟦EMAIL_1⟧` marker text was escaped as `⟦M=...⟧` and
-        // round-trips to itself, never to `[EMAIL_1]`.
-        let marker_output = "⟦M=EMAIL_1=⟧ [EMAIL_1]";
+        // Pre-existing `⟦EMAIL_1⟧` marker text: its opener is doubled, and
+        // restore reassembles it exactly (never to `[EMAIL_1]`).
+        let marker_output = "⟦⟦EMAIL_1⟧ [EMAIL_1]";
         assert_eq!(
             restore_text(&vault, marker_output).unwrap(),
             "⟦EMAIL_1⟧ alice@acme.com"
         );
+    }
+
+    #[test]
+    fn scrub_restore_round_trips_marker_literals() {
+        let (_dir, vault) = temp_vault(24);
+        let scrubber = crate::detector::Scrubber::new(
+            crate::config::Config::default(),
+            Some(vault),
+            None,
+            false,
+        )
+        .unwrap();
+        // Literals that collide with scrub's own escape vocabulary must
+        // round-trip exactly through scrub -> restore.
+        for original in [
+            "[EMAIL_1]",
+            "⟦EMAIL_1⟧",
+            "⟦T=EMAIL_1=⟧",
+            "⟦[EMAIL_1]⟧",
+            "⟦⟦",
+            "⟧",
+            "⟦",
+            "a ⟦EMAIL_1⟧ b [EMAIL_1] c ⟦T=EMAIL_1=⟧ d",
+        ] {
+            let scrubbed = scrubber.scrub_text(original).unwrap();
+            let restored = restore_text(
+                scrubber.vault().expect("vault attached"),
+                &scrubbed,
+            )
+            .unwrap();
+            assert_eq!(restored, original, "round trip failed for {original:?}");
+        }
     }
 
     #[test]

@@ -450,27 +450,29 @@ struct PendingSpan {
 }
 
 /// Escapes text that would otherwise be confused with scrub output during
-/// `restore`:
-/// - token-shaped literals (`[EMAIL_1]`) become `⟦T=EMAIL_1=⟧`
-/// - pre-existing escape markers (`⟦EMAIL_1⟧`) become `⟦M=EMAIL_1=⟧`
+/// `restore`, so that `restore_text` decodes *only* escapes introduced by
+/// scrubbing:
 ///
-/// Marker pass runs first; neither replacement introduces a shape the other
-/// pass could re-match, and `restore_text` decodes both (and only these)
-/// forms — never the content of decrypted values.
+/// 1. every literal `⟦` in the input is doubled (`⟦EMAIL_1⟧` →
+///    `⟦⟦EMAIL_1⟧`), so a single-`⟦` opener in the output can only come
+///    from scrub itself — including input that literally contains our own
+///    escape format like `⟦T=EMAIL_1=⟧`;
+/// 2. token-shaped literals (`[EMAIL_1]`) are then tagged `⟦T=EMAIL_1=⟧`
+///    so `restore` returns them as-is instead of trying to decrypt them.
+///
+/// `restore_text` decodes both forms in one left-to-right scan and inserts
+/// decrypted values verbatim (never re-processing them).
 fn escape_existing_tokens(text: &str) -> String {
-    static MARKER_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static TOKEN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let marker_re = MARKER_RE.get_or_init(|| {
-        Regex::new(r"⟦(?<label>[A-Z][A-Z0-9_]*)_(?<idx>[0-9]+)⟧").expect("valid marker regex")
-    });
-    let after_markers = marker_re
-        .replace_all(text, "⟦M=${label}_${idx}=⟧")
-        .into_owned();
+    // Pass 1: double literal escape markers. Must run before tagging so the
+    // tag pass's own `⟦` openers are never doubled.
+    let doubled = text.replace('⟦', "⟦⟦");
+    // Pass 2: tag token-shaped literals.
     let token_re = TOKEN_RE.get_or_init(|| {
         Regex::new(r"\[(?<label>[A-Z][A-Z0-9_]*)_(?<idx>[0-9]+)\]").expect("valid token regex")
     });
     token_re
-        .replace_all(&after_markers, "⟦T=${label}_${idx}=⟧")
+        .replace_all(&doubled, "⟦T=${label}_${idx}=⟧")
         .into_owned()
 }
 
@@ -803,10 +805,15 @@ mod tests {
         assert!(out.contains("⟦T=EMAIL_1=⟧"), "{out}");
         assert!(out.contains("[EMAIL_1]"), "{out}");
         assert_eq!(out.matches("[EMAIL_1]").count(), 1, "{out}");
-        // Pre-existing `⟦EMAIL_1⟧` marker text is escaped too.
+        // Pre-existing `⟦EMAIL_1⟧` marker text: only its opener is doubled,
+        // so it can never be mistaken for a scrub-introduced escape.
         let out = scrub(&Config::default(), "⟦EMAIL_1⟧ alice@acme.com");
-        assert!(out.contains("⟦M=EMAIL_1=⟧"), "{out}");
+        assert!(out.contains("⟦⟦EMAIL_1⟧"), "{out}");
         assert!(out.contains("[EMAIL_1]"), "{out}");
+        // Literal text shaped exactly like our own escape format is doubled
+        // too: restore can then decode only scrub-introduced escapes.
+        let out = scrub(&Config::default(), "⟦T=EMAIL_1=⟧");
+        assert_eq!(out, "⟦⟦T=EMAIL_1=⟧");
     }
 
     #[test]

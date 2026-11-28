@@ -273,14 +273,23 @@ fn preexisting_token_text_round_trips() {
     assert_eq!(code, 0);
     assert_eq!(restored, original, "pre-existing tokens must not be over-restored");
 
-    // Pre-existing `⟦EMAIL_1⟧` marker text round-trips unchanged.
+    // Pre-existing `⟦EMAIL_1⟧` marker text round-trips unchanged, as does
+    // text shaped exactly like our own escape format.
     let original_marker = "⟦EMAIL_1⟧ mail alice@acme.com\n";
     let (scrubbed, code) = env.run(&["scrub"], Some(original_marker));
     assert_eq!(code, 0);
-    assert!(scrubbed.contains("⟦M=EMAIL_1=⟧"), "{scrubbed}");
+    assert!(scrubbed.contains("⟦⟦EMAIL_1⟧"), "{scrubbed}");
     let (restored, code) = env.run(&["restore"], Some(&scrubbed));
     assert_eq!(code, 0);
     assert_eq!(restored, original_marker, "marker text must round-trip");
+
+    let original_tagged = "⟦T=EMAIL_1=⟧ mail alice@acme.com\n";
+    let (scrubbed, code) = env.run(&["scrub"], Some(original_tagged));
+    assert_eq!(code, 0);
+    assert!(scrubbed.contains("⟦⟦T=EMAIL_1=⟧"), "{scrubbed}");
+    let (restored, code) = env.run(&["restore"], Some(&scrubbed));
+    assert_eq!(code, 0);
+    assert_eq!(restored, original_tagged, "escape-format literals must round-trip");
 }
 
 #[test]
