@@ -15,7 +15,7 @@ pub enum Mode {
     name = "piikill",
     version,
     about = "Scrub and reversibly pseudonymize PII and secrets before they reach LLMs.",
-    after_help = "Examples:\n  piikill scrub < data.txt\n  piikill exec -- git log -p\n  piikill restore < scrubbed.txt"
+    after_help = "Examples:\n  piikill scrub < data.txt\n  piikill exec -- git log -p\n  piikill restore < scrubbed.txt\n  piikill init -g\n  piikill rewrite git log -p"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -66,5 +66,45 @@ pub enum Command {
         /// Only remove mappings whose TTL has expired.
         #[arg(long)]
         expired: bool,
+    },
+    /// Patch agent configurations to intercept and scrub commands.
+    Init {
+        /// Patch global agent configs (~/.claude, ~/.codex, ...) instead of
+        /// project-scoped ones.
+        #[arg(short = 'g', long)]
+        global: bool,
+        /// Also patch Codex CLI.
+        #[arg(long)]
+        codex: bool,
+        /// Also install the OpenCode plugin.
+        #[arg(long)]
+        opencode: bool,
+        /// Additional agents to patch (repeatable).
+        #[arg(long, value_enum, value_name = "AGENT")]
+        agent: Vec<crate::agents::AgentKind>,
+        /// Patch every supported agent.
+        #[arg(long)]
+        all: bool,
+        /// Show the hook status across all supported agents.
+        #[arg(long)]
+        show: bool,
+        /// Remove what a previous `init` installed.
+        #[arg(long)]
+        uninstall: bool,
+    },
+    /// Rewrite a shell command into its scrubbed `piikill exec -- ...` form.
+    ///
+    /// With arguments, prints the rewritten command. With no arguments, reads
+    /// a Claude Code `PreToolUse` hook payload from stdin and emits the hook
+    /// response with `updatedInput.command` rewritten (fail-open on anything
+    /// unexpected).
+    Rewrite {
+        /// The raw command (joined with spaces).
+        #[arg(
+            trailing_var_arg = true,
+            value_name = "COMMAND [ARGS...]",
+            allow_hyphen_values = true
+        )]
+        command: Vec<String>,
     },
 }
