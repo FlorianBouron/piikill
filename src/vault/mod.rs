@@ -151,23 +151,27 @@ impl Vault {
         if outcome.is_err() {
             let _ = self.conn.execute_batch("ROLLBACK");
         }
-        let token = outcome?;
+        // Cache the mapping's *actual* expiry (a pre-existing row keeps its
+        // own deadline), so a long-running scrub never keeps emitting a token
+        // whose restore-side lookup has already expired.
+        let (token, actual_expiry) = outcome?;
         self.seen
             .borrow_mut()
-            .insert(cache_key, (token.clone(), expires));
+            .insert(cache_key, (token.clone(), actual_expiry));
         self.bump_stats(kind);
         Ok(token)
     }
 
     /// Counter read + mapping insert + counter update, all inside the open
-    /// `BEGIN IMMEDIATE` transaction; commits before returning.
+    /// `BEGIN IMMEDIATE` transaction; commits before returning the token and
+    /// its actual `expires_at` (existing mappings keep their own deadline).
     fn allocate_token(
         &self,
         kind: &str,
         raw: &str,
         raw_hash: &[u8],
         expires: i64,
-    ) -> Result<String, VaultError> {
+    ) -> Result<(String, i64), VaultError> {
         let now = chrono::Utc::now().timestamp_millis();
         let existing: Option<(String, i64)> = self
             .conn
@@ -181,7 +185,7 @@ impl Vault {
         if let Some((token, existing_expiry)) = existing {
             if existing_expiry > now {
                 self.conn.execute_batch("COMMIT").map_err(VaultError::Sqlite)?;
-                return Ok(token);
+                return Ok((token, existing_expiry));
             }
             self.conn.execute(
                 "DELETE FROM mappings WHERE kind = ?1 AND raw_hash = ?2",
@@ -206,7 +210,7 @@ impl Vault {
         )?;
         if inserted == 0 {
             // Another process inserted this exact value between our cache
-            // lookup and the transaction; adopt its token.
+            // lookup and the transaction; adopt its token and expiry.
             let (token, existing_expiry): (String, i64) = self.conn.query_row(
                 "SELECT token, expires_at FROM mappings WHERE kind = ?1 AND raw_hash = ?2",
                 params![kind, raw_hash],
@@ -214,7 +218,7 @@ impl Vault {
             )?;
             if existing_expiry > now {
                 self.conn.execute_batch("COMMIT").map_err(VaultError::Sqlite)?;
-                return Ok(token);
+                return Ok((token, existing_expiry));
             }
             // Unreachable inside an IMMEDIATE transaction: the only conflict
             // possible is the (kind, raw_hash) primary key, and an expired
@@ -227,7 +231,7 @@ impl Vault {
             params![kind, idx],
         )?;
         self.conn.execute_batch("COMMIT").map_err(VaultError::Sqlite)?;
-        Ok(token)
+        Ok((token, expires))
     }
 
     /// Buffers one masked-entity occurrence in memory.
@@ -375,49 +379,63 @@ fn keyed_hash(key: &[u8], raw: &str) -> Vec<u8> {
 }
 
 /// Replaces `[KIND_n]` tokens in `text` with their original values.
+///
+/// Escaped literals are decoded in the same left-to-right scan so decrypted
+/// values are inserted verbatim and never re-processed:
+/// - `⟦T=X_n=⟧` was a literal `[X_n]` in the scrub input,
+/// - `⟦M=X_n=⟧` was a literal `⟦X_n⟧` in the scrub input.
+///
 /// Unmapped, expired or non-pseudonymized tokens (e.g. `[REDACTED]`,
-/// `[EMAIL:a1b2c3]`) are left untouched. Token-shaped text that was already
-/// present in the scrub input (escaped as `⟦KIND_n⟧` during scrubbing) is
-/// unescaped back to its literal form.
+/// `[EMAIL:a1b2c3]`) are left untouched.
 pub fn restore_text(vault: &Vault, text: &str) -> Result<String, VaultError> {
-    let token_re = Regex::new(r"\[(?<label>[A-Z][A-Z0-9_]*)_(?<idx>[0-9]+)\]")
-        .map_err(|e| VaultError::Key(e.to_string()))?;
+    static COMBINED_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let combined = COMBINED_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"⟦(?<kind>[TM])=(?<elabel>[A-Z][A-Z0-9_]*)_(?<eidx>[0-9]+)=⟧",
+            r"|\[(?<rlabel>[A-Z][A-Z0-9_]*)_(?<ridx>[0-9]+)\]"
+        ))
+        .expect("valid restore regex")
+    });
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
-    for caps in token_re.captures_iter(text) {
+    for caps in combined.captures_iter(text) {
         let whole = caps.get(0).expect("capture 0");
-        let label = caps
-            .name("label")
-            .map(|m| m.as_str())
-            .expect("label is a named group");
-        // Tokens with oversized indices cannot exist in the vault; leave
-        // them unchanged instead of panicking on the u64 parse.
-        let Some(idx) = caps.name("idx").and_then(|m| m.as_str().parse::<u64>().ok()) else {
-            continue;
-        };
-        match vault.lookup(label, idx)? {
-            Some(raw) => {
-                out.push_str(&text[last..whole.start()]);
-                out.push_str(raw.as_str());
-                last = whole.end();
+        out.push_str(&text[last..whole.start()]);
+        if let Some(kind) = caps.name("kind") {
+            // Escaped literal from the scrub input: decode verbatim.
+            let label = caps
+                .name("elabel")
+                .map(|m| m.as_str())
+                .expect("elabel is a named group");
+            let idx = caps
+                .name("eidx")
+                .map(|m| m.as_str())
+                .expect("eidx is a named group");
+            match kind.as_str() {
+                "T" => out.push_str(&format!("[{label}_{idx}]")),
+                _ => out.push_str(&format!("⟦{label}_{idx}⟧")),
             }
-            None => continue,
+        } else {
+            let label = caps
+                .name("rlabel")
+                .map(|m| m.as_str())
+                .expect("rlabel is a named group");
+            // Tokens with oversized indices cannot exist in the vault; leave
+            // them unchanged instead of panicking on the u64 parse.
+            let Some(idx) = caps.name("ridx").and_then(|m| m.as_str().parse::<u64>().ok()) else {
+                out.push_str(whole.as_str());
+                last = whole.end();
+                continue;
+            };
+            match vault.lookup(label, idx)? {
+                Some(raw) => out.push_str(raw.as_str()),
+                None => out.push_str(whole.as_str()),
+            }
         }
+        last = whole.end();
     }
     out.push_str(&text[last..]);
-    Ok(unescape_existing_tokens(&out))
-}
-
-/// Inverse of the scrubber's token escaping: `⟦EMAIL_1⟧` was literal
-/// `[EMAIL_1]` in the original input.
-fn unescape_existing_tokens(text: &str) -> String {
-    static ESCAPE_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let escape_re = ESCAPE_RE.get_or_init(|| {
-        Regex::new(r"⟦(?<label>[A-Z][A-Z0-9_]*)_(?<idx>[0-9]+)⟧").expect("valid escape regex")
-    });
-    escape_re
-        .replace_all(text, "[${label}_${idx}]")
-        .into_owned()
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -536,12 +554,32 @@ mod tests {
     fn restore_unescapes_preexisting_tokens() {
         let (_dir, vault) = temp_vault(24);
         // Scrub output where the input already contained `[EMAIL_1]`:
-        // it was escaped as `⟦EMAIL_1⟧`, and the real email got `[EMAIL_1]`.
+        // it was escaped as `⟦T=EMAIL_1=⟧`, and the real email got `[EMAIL_1]`.
         vault.get_or_insert("EMAIL", "alice@acme.com").unwrap();
-        let scrub_output = "⟦EMAIL_1⟧ [EMAIL_1]";
+        let scrub_output = "⟦T=EMAIL_1=⟧ [EMAIL_1]";
         assert_eq!(
             restore_text(&vault, scrub_output).unwrap(),
             "[EMAIL_1] alice@acme.com"
+        );
+        // Pre-existing `⟦EMAIL_1⟧` marker text was escaped as `⟦M=...⟧` and
+        // round-trips to itself, never to `[EMAIL_1]`.
+        let marker_output = "⟦M=EMAIL_1=⟧ [EMAIL_1]";
+        assert_eq!(
+            restore_text(&vault, marker_output).unwrap(),
+            "⟦EMAIL_1⟧ alice@acme.com"
+        );
+    }
+
+    #[test]
+    fn restore_never_rescans_decrypted_values() {
+        let (_dir, vault) = temp_vault(24);
+        // The decrypted value itself contains marker text; it must be
+        // inserted verbatim, not decoded.
+        vault.get_or_insert("EMAIL", "weird ⟦T=JWT_1=⟧ value").unwrap();
+        let scrub_output = "[EMAIL_1]";
+        assert_eq!(
+            restore_text(&vault, scrub_output).unwrap(),
+            "weird ⟦T=JWT_1=⟧ value"
         );
     }
 

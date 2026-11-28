@@ -232,6 +232,11 @@ impl Scrubber {
         let mut replaced = false;
         while let Some(caps) = rule.regex.captures_at(text, pos) {
             let whole = caps.get(0).expect("capture 0");
+            if whole.as_str().is_empty() {
+                // Empty matches can never be tokenized and would loop
+                // forever at end-of-text.
+                break;
+            }
             let span = rule.capture.and_then(|i| caps.get(i)).unwrap_or(whole);
             let value = span.as_str();
             if !value.is_empty()
@@ -311,10 +316,20 @@ impl Scrubber {
             let mut pos = 0usize;
             while let Some(caps) = rule.regex.captures_at(text, pos) {
                 let whole = caps.get(0).expect("capture 0");
+                if whole.as_str().is_empty() {
+                    // Empty matches can never be tokenized and would loop
+                    // forever at end-of-text (e.g. custom rule `.*`).
+                    break;
+                }
                 let span = rule.capture.and_then(|i| caps.get(i)).unwrap_or(whole);
                 let value = span.as_str();
-                if !value.is_empty()
-                    && rule.validate.validate(value)
+                if value.is_empty() {
+                    // Empty capture inside a nonempty match: skip it; the
+                    // nonempty `whole` guarantees forward progress.
+                    pos = Self::next_boundary(text, whole.start());
+                    continue;
+                }
+                if rule.validate.validate(value)
                     && self.allow(&rule.name, value, text, whole.start())
                 {
                     spans.push(PendingSpan {
@@ -424,16 +439,28 @@ struct PendingSpan {
     value: String,
 }
 
-/// Escapes token-shaped text (`[EMAIL_1]`) already present in the input by
-/// wrapping it in `⟦ ⟧` markers; `vault::restore_text` unescapes them back to
-/// the literal text.
+/// Escapes text that would otherwise be confused with scrub output during
+/// `restore`:
+/// - token-shaped literals (`[EMAIL_1]`) become `⟦T=EMAIL_1=⟧`
+/// - pre-existing escape markers (`⟦EMAIL_1⟧`) become `⟦M=EMAIL_1=⟧`
+///
+/// Marker pass runs first; neither replacement introduces a shape the other
+/// pass could re-match, and `restore_text` decodes both (and only these)
+/// forms — never the content of decrypted values.
 fn escape_existing_tokens(text: &str) -> String {
+    static MARKER_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static TOKEN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let marker_re = MARKER_RE.get_or_init(|| {
+        Regex::new(r"⟦(?<label>[A-Z][A-Z0-9_]*)_(?<idx>[0-9]+)⟧").expect("valid marker regex")
+    });
+    let after_markers = marker_re
+        .replace_all(text, "⟦M=${label}_${idx}=⟧")
+        .into_owned();
     let token_re = TOKEN_RE.get_or_init(|| {
         Regex::new(r"\[(?<label>[A-Z][A-Z0-9_]*)_(?<idx>[0-9]+)\]").expect("valid token regex")
     });
     token_re
-        .replace_all(text, "⟦${label}_${idx}⟧")
+        .replace_all(&after_markers, "⟦T=${label}_${idx}=⟧")
         .into_owned()
 }
 
@@ -478,11 +505,15 @@ impl<'a> LineScrubber<'a> {
         Ok(Some(self.scrubber.scrub_text(line)?))
     }
 
-    /// Emits any still-buffered PEM block at end-of-stream. An unterminated
-    /// block is scrubbed line-by-line instead of being dropped.
+    /// Emits any still-buffered PEM block at end-of-stream.
+    ///
+    /// An unterminated block may still contain key material, so it is masked
+    /// wholesale with a reversible `[PRIVATE_KEY_N]` token instead of being
+    /// printed unchanged — ordinary line rules cannot match a block whose
+    /// closing marker never arrived.
     pub fn flush(&mut self) -> Result<Option<String>> {
         match self.pem.take() {
-            Some(block) => Ok(Some(self.scrubber.scrub_text(&block)?)),
+            Some(block) => Ok(Some(self.scrubber.token_for("PRIVATE_KEY", &block)?)),
             None => Ok(None),
         }
     }
@@ -705,12 +736,27 @@ mod tests {
         let s = Scrubber::new(Config::default(), None, None, false).expect("scrubber");
         let mut ls = LineScrubber::new(&s);
         assert_eq!(ls.feed("-----BEGIN PRIVATE KEY-----").expect("feed"), None);
-        // A truncated key must not discard the buffered lines.
+        // A truncated key must not be printed: it is masked reversibly.
         let flushed = ls.flush().expect("flush").expect("some");
-        assert!(flushed.contains("MIIEow") || flushed.contains("BEGIN"), "{flushed}");
+        assert_eq!(flushed, "[PRIVATE_KEY_1]");
         // Subsequent lines scrub normally after the flush.
         let next = ls.feed("alice@acme.com").expect("feed");
         assert_eq!(next.as_deref(), Some("[EMAIL_1]"));
+    }
+
+    #[test]
+    fn custom_rule_that_matches_empty_terminates() {
+        // `.*` also produces an empty match at end-of-line; the scan must
+        // terminate instead of hanging, and the nonempty match is tokenized.
+        let mut config = Config::default();
+        config
+            .custom_rules
+            .rules
+            .insert("everything".to_string(), ".*".to_string());
+        let out = scrub(&config, "abc");
+        assert_eq!(out, "[EVERYTHING_1]");
+        // Empty-only line terminates with no output change.
+        assert_eq!(scrub(&config, "\n"), "\n");
     }
 
     #[test]
@@ -728,9 +774,13 @@ mod tests {
     #[test]
     fn existing_token_text_is_escaped_and_restorable() {
         let out = scrub(&Config::default(), "[EMAIL_1] alice@acme.com");
-        assert!(out.contains("⟦EMAIL_1⟧"), "{out}");
+        assert!(out.contains("⟦T=EMAIL_1=⟧"), "{out}");
         assert!(out.contains("[EMAIL_1]"), "{out}");
         assert_eq!(out.matches("[EMAIL_1]").count(), 1, "{out}");
+        // Pre-existing `⟦EMAIL_1⟧` marker text is escaped too.
+        let out = scrub(&Config::default(), "⟦EMAIL_1⟧ alice@acme.com");
+        assert!(out.contains("⟦M=EMAIL_1=⟧"), "{out}");
+        assert!(out.contains("[EMAIL_1]"), "{out}");
     }
 
     #[test]

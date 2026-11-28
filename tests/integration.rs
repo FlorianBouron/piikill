@@ -267,11 +267,33 @@ fn preexisting_token_text_round_trips() {
     let (scrubbed, code) = env.run(&["scrub"], Some(original));
     assert_eq!(code, 0);
     // The pre-existing `[EMAIL_1]` is escaped; the real email gets the token.
-    assert!(scrubbed.contains("⟦EMAIL_1⟧"), "{scrubbed}");
+    assert!(scrubbed.contains("⟦T=EMAIL_1=⟧"), "{scrubbed}");
     assert_eq!(scrubbed.matches("[EMAIL_1]").count(), 1, "{scrubbed}");
     let (restored, code) = env.run(&["restore"], Some(&scrubbed));
     assert_eq!(code, 0);
     assert_eq!(restored, original, "pre-existing tokens must not be over-restored");
+
+    // Pre-existing `⟦EMAIL_1⟧` marker text round-trips unchanged.
+    let original_marker = "⟦EMAIL_1⟧ mail alice@acme.com\n";
+    let (scrubbed, code) = env.run(&["scrub"], Some(original_marker));
+    assert_eq!(code, 0);
+    assert!(scrubbed.contains("⟦M=EMAIL_1=⟧"), "{scrubbed}");
+    let (restored, code) = env.run(&["restore"], Some(&scrubbed));
+    assert_eq!(code, 0);
+    assert_eq!(restored, original_marker, "marker text must round-trip");
+}
+
+#[test]
+fn custom_rule_matching_empty_terminates() {
+    // A custom rule whose regex can match empty (`.*`) must not hang scrub.
+    let env = TestEnv::new();
+    write_config(
+        &env,
+        "[custom_rules]\neverything = \".*\"\n",
+    );
+    let (out, code) = env.run(&["scrub"], Some("hello world\n"));
+    assert_eq!(code, 0, "scrub must terminate");
+    assert_eq!(out, "[EVERYTHING_1]\n", "{out}");
 }
 
 #[test]
@@ -304,10 +326,16 @@ fn exec_flushes_unterminated_pem_block_at_eof() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(0));
     assert!(stdout.starts_with("before\n"), "leading text preserved: {stdout}");
-    assert!(stdout.contains("-----BEGIN PRIVATE KEY-----"), "no data lost: {stdout}");
-    assert!(stdout.contains("MIIEowIBAAKCAQEA"), "no data lost: {stdout}");
-    assert!(stdout.contains("more"), "no data lost: {stdout}");
-    assert!(!stdout.contains("[PRIVATE_KEY_"), "unterminated block is not tokenized: {stdout}");
+    // The truncated block must never reach stdout in plaintext: it is
+    // masked with a reversible token at end-of-stream.
+    assert!(stdout.contains("[PRIVATE_KEY_1]"), "{stdout}");
+    assert!(!stdout.contains("MIIEowIBAAKCAQEA"), "key body must be masked: {stdout}");
+    assert!(!stdout.contains("more"), "trailing buffer must be masked: {stdout}");
+    // ...and restore recovers the original block.
+    let (restored, code) = env.run(&["restore"], Some(&stdout));
+    assert_eq!(code, 0);
+    assert!(restored.contains("-----BEGIN PRIVATE KEY-----"), "{restored}");
+    assert!(restored.contains("MIIEowIBAAKCAQEA"), "{restored}");
 }
 
 #[test]
