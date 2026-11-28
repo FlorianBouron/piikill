@@ -24,8 +24,6 @@ pub enum Validator {
     Card,
     Ssn,
     Iban,
-    /// Only matches the given username (used for the `[USER_N]` path rule).
-    UserExact(String),
 }
 
 impl Validator {
@@ -39,7 +37,6 @@ impl Validator {
             Self::Card => valid_card(s),
             Self::Ssn => valid_ssn(s),
             Self::Iban => valid_iban(s),
-            Self::UserExact(expected) => s.eq_ignore_ascii_case(expected),
         }
     }
 }
@@ -106,31 +103,9 @@ fn valid_ipv4(s: &str) -> bool {
 }
 
 fn valid_ipv6_candidate(s: &str) -> bool {
-    if !s.contains(':') {
-        return false;
-    }
-    // `::`-compressed forms must be at least the length of `::1`, and must
-    // contain at least one group of 3+ hex digits; full forms need 8 groups
-    // (7 colons). This keeps code identifiers such as `d::` (from
-    // `std::vec::Vec`) or `ec::` from being mistaken for IPv6 addresses.
-    let colons = s.matches(':').count();
-    if s.contains("::") {
-        if s.len() < 4 {
-            return false;
-        }
-        let longest_group = s
-            .split(':')
-            .filter(|g| !g.is_empty())
-            .map(str::len)
-            .max()
-            .unwrap_or(0);
-        if longest_group < 3 {
-            return false;
-        }
-    } else if colons < 7 {
-        return false;
-    }
-    s.parse::<std::net::Ipv6Addr>().is_ok()
+    // The parser is the authority; surrounding-text checks that separate
+    // code (e.g. `std::vec::Vec`) from real addresses live in `allow()`.
+    s.contains(':') && s.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
 fn valid_email(s: &str) -> bool {
@@ -217,16 +192,20 @@ fn valid_iban(s: &str) -> bool {
 }
 
 /// Trigger substrings per rule; an empty list means "always run".
+///
+/// All triggers are lowercase and matched case-insensitively, so a candidate
+/// filter can never miss a differently-cased input the regex accepts (e.g.
+/// `cF=` for the case-insensitive Cloudflare pattern).
 const TRIGGERS: &[&[&str]] = &[
-    &["-----BEGIN"],                       // PEM
+    &["-----begin"],                       // PEM
     &["://"],                              // DB_URI
     &["eyJ"],                              // JWT
-    &["AKIA"],                             // AWS
+    &["akia"],                             // AWS
     &["sk-ant"],                           // ANTHROPIC
     &["sk-"],                              // OPENAI
     &["sk_", "rk_"],                       // STRIPE
     &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"], // GITHUB
-    &["cf", "CF", "Cf", "cloudflare", "Cloudflare", "CLOUDFLARE"], // CLOUDFLARE
+    &["cf", "cloudflare"],                 // CLOUDFLARE
     &["earer"],                            // BEARER
     &["@"],                                // EMAIL
     &[],                                   // CARD (grouped)
@@ -273,7 +252,10 @@ fn build() -> RuleSet {
             patterns.push(trigger);
         }
     }
-    let ac = AhoCorasick::new(patterns).expect("aho-corasick build");
+    let ac = AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build(patterns)
+        .expect("aho-corasick build");
     RuleSet { rules, ac, trigger_map, always }
 }
 
@@ -331,18 +313,20 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_validator_rejects_rust_paths_and_times() {
-        // `::1` is a valid IPv6 address but has no 3+ digit group; it is kept
-        // safe by the built-in allowlist (loopback is never masked).
+    fn ipv6_validator_rejects_non_addresses() {
         assert!(valid_ipv6_candidate("2001:db8::1"));
         assert!(valid_ipv6_candidate("fe80::1"));
-        assert!(!valid_ipv6_candidate("::1"));
+        assert!(valid_ipv6_candidate("fd::1"));
+        assert!(valid_ipv6_candidate("1:2:3:4:5:6::7"));
         assert!(valid_ipv6_candidate("2001:0db8:85a3:0000:0000:8a2e:0370:7334"));
-        assert!(!valid_ipv6_candidate("d::")); // Rust module path fragment
-        assert!(!valid_ipv6_candidate("ec::")); // from `std::vec::Vec`
+        // Short/loopback forms parse too; the built-in allowlist and the
+        // surrounding-text boundary check (see `Scrubber::allow`) keep code
+        // identifiers like `std::vec::Vec` safe.
+        assert!(valid_ipv6_candidate("::1"));
         assert!(!valid_ipv6_candidate("10:22:33")); // timestamp
         assert!(!valid_ipv6_candidate("a1:b2:c3:d4:e5:f6")); // MAC address
         assert!(!valid_ipv6_candidate("ABCDEF::1")); // group too long
+        assert!(!valid_ipv6_candidate("abc")); // no colon
     }
 
     #[test]

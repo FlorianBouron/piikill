@@ -22,7 +22,9 @@ impl TestEnv {
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_piikill"));
         cmd.env("PIIKILL_VAULT_DB", self.vault_db())
-            .env("PIIKILL_VAULT_KEY", "ab".repeat(32));
+            .env("PIIKILL_VAULT_KEY", "ab".repeat(32))
+            // Isolate from any real ~/.config/piikill/config.toml.
+            .env("XDG_CONFIG_HOME", self.dir.path());
         cmd
     }
 
@@ -54,6 +56,13 @@ impl TestEnv {
 
 fn vault_db_exists(env: &TestEnv) -> bool {
     Path::new(&env.vault_db()).exists()
+}
+
+/// Writes `content` to `<tmp>/piikill/config.toml` (via XDG_CONFIG_HOME).
+fn write_config(env: &TestEnv, content: &str) {
+    let config_dir = env.dir.path().join("piikill");
+    std::fs::create_dir_all(&config_dir).expect("config dir");
+    std::fs::write(config_dir.join("config.toml"), content).expect("write config");
 }
 
 #[test]
@@ -184,6 +193,7 @@ fn scrub_file_flag_reads_files() {
         .args(["scrub", "--file", input_path.to_str().expect("path")])
         .env("PIIKILL_VAULT_DB", db)
         .env("PIIKILL_VAULT_KEY", "ab".repeat(32))
+        .env("XDG_CONFIG_HOME", env.dir.path())
         .output()
         .expect("run scrub --file");
     let out = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -248,4 +258,89 @@ fn hash_mode_is_not_restorable_and_redact_mode_collapses() {
 
     let (redacted, _) = env.run(&["scrub", "--mode", "redact"], Some("alice@acme.com 10.0.0.42\n"));
     assert_eq!(redacted, "[REDACTED] [REDACTED]\n");
+}
+
+#[test]
+fn preexisting_token_text_round_trips() {
+    let env = TestEnv::new();
+    let original = "[EMAIL_1] mail alice@acme.com\n";
+    let (scrubbed, code) = env.run(&["scrub"], Some(original));
+    assert_eq!(code, 0);
+    // The pre-existing `[EMAIL_1]` is escaped; the real email gets the token.
+    assert!(scrubbed.contains("⟦EMAIL_1⟧"), "{scrubbed}");
+    assert_eq!(scrubbed.matches("[EMAIL_1]").count(), 1, "{scrubbed}");
+    let (restored, code) = env.run(&["restore"], Some(&scrubbed));
+    assert_eq!(code, 0);
+    assert_eq!(restored, original, "pre-existing tokens must not be over-restored");
+}
+
+#[test]
+fn exec_preserves_crlf_and_unterminated_last_line() {
+    let env = TestEnv::new();
+    let output = env
+        .command()
+        .args(["exec", "--", "printf", "alice@acme.com\r\nplain"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run exec");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout, "[EMAIL_1]\r\nplain", "{stdout}");
+}
+
+#[test]
+fn exec_flushes_unterminated_pem_block_at_eof() {
+    let env = TestEnv::new();
+    let output = env
+        .command()
+        .args(["exec", "--", "sh", "-c",
+            "printf 'before\n-----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEA\nmore\n'"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run exec");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stdout.starts_with("before\n"), "leading text preserved: {stdout}");
+    assert!(stdout.contains("-----BEGIN PRIVATE KEY-----"), "no data lost: {stdout}");
+    assert!(stdout.contains("MIIEowIBAAKCAQEA"), "no data lost: {stdout}");
+    assert!(stdout.contains("more"), "no data lost: {stdout}");
+    assert!(!stdout.contains("[PRIVATE_KEY_"), "unterminated block is not tokenized: {stdout}");
+}
+
+#[test]
+fn invalid_config_fails_loudly() {
+    let env = TestEnv::new();
+    write_config(&env, "[general\nmode = \"pseudonymize\"\n");
+    let output = env
+        .command()
+        .args(["scrub"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            child.stdin.take().expect("stdin").write_all(b"alice@acme.com\n")?;
+            child.wait_with_output()
+        })
+        .expect("run scrub");
+    assert_ne!(output.status.code(), Some(0), "invalid config must fail loudly");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("config"), "{stderr}");
+}
+
+#[test]
+fn purge_keeps_token_numbers_increasing() {
+    let env = TestEnv::new();
+    let (first, _) = env.run(&["scrub"], Some("alice@acme.com\n"));
+    assert_eq!(first.trim(), "[EMAIL_1]");
+    env.run(&["purge"], None);
+    let (second, _) = env.run(&["scrub"], Some("bob@corp.dev\n"));
+    assert_eq!(second.trim(), "[EMAIL_2]", "counters survive purges");
+    // The purged token stays unmapped instead of mapping to the new value.
+    let (restored, _) = env.run(&["restore"], Some("[EMAIL_1]\n"));
+    assert_eq!(restored.trim(), "[EMAIL_1]");
 }

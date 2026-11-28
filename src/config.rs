@@ -112,10 +112,13 @@ pub struct Config {
 }
 
 impl Config {
-    /// Load the config from `~/.config/piikill/config.toml`, falling back to
-    /// defaults when the file is missing.
-    pub fn load() -> Self {
-        Self::load_from(crate::paths::config_file()).unwrap_or_default()
+    /// Load the config from `~/.config/piikill/config.toml`.
+    ///
+    /// A missing file falls back to defaults, but unreadable or invalid
+    /// files are errors: a TOML typo must never silently drop the user's
+    /// allowlists or custom rules before scrubbed output is produced.
+    pub fn load() -> anyhow::Result<Self> {
+        Self::load_from(crate::paths::config_file())
     }
 
     /// Load from an explicit path (used by tests and `--config` plumbing).

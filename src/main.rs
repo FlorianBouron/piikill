@@ -15,7 +15,7 @@ use clap::Parser;
 
 use crate::cli::{Cli, Command, Mode};
 use crate::config::{Config, GeneralMode};
-use crate::detector::Scrubber;
+use crate::detector::{LineScrubber, Scrubber};
 use crate::vault::{Vault, restore_text};
 
 fn main() {
@@ -36,8 +36,12 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
+fn load_config() -> Result<Config> {
+    Config::load().context("failed to load the configuration")
+}
+
 fn open_vault() -> Result<Vault> {
-    let ttl = Config::load().general.vault_ttl_hours;
+    let ttl = load_config()?.general.vault_ttl_hours;
     Vault::open_default(ttl).with_context(|| "failed to open the local vault")
 }
 
@@ -75,7 +79,7 @@ fn print_output(text: &str) -> Result<()> {
 fn run_scrub(file: Option<String>, mode: Option<Mode>, dry_run: bool) -> Result<()> {
     let input = read_input(file.as_ref())?;
     let vault = if dry_run { None } else { Some(open_vault()?) };
-    let scrubber = Scrubber::new(Config::load(), vault, mode_from_cli(mode), dry_run)?;
+    let scrubber = Scrubber::new(load_config()?, vault, mode_from_cli(mode), dry_run)?;
     let output = scrubber.scrub_text(&input)?;
     print_output(&output)?;
     if let Some(vault) = scrubber.vault() {
@@ -86,12 +90,31 @@ fn run_scrub(file: Option<String>, mode: Option<Mode>, dry_run: bool) -> Result<
     Ok(())
 }
 
+/// Splits raw child output into `(line body, line ending)`, preserving the
+/// original ending so `exec` output keeps CRLFs and unterminated last lines.
+fn split_line_ending(buf: &[u8]) -> (String, String) {
+    let (body_end, ending): (usize, &str) = match buf.last() {
+        Some(b'\n') => {
+            if buf.len() >= 2 && buf[buf.len() - 2] == b'\r' {
+                (buf.len() - 2, "\r\n")
+            } else {
+                (buf.len() - 1, "\n")
+            }
+        }
+        _ => (buf.len(), ""),
+    };
+    (
+        String::from_utf8_lossy(&buf[..body_end]).into_owned(),
+        ending.to_string(),
+    )
+}
+
 fn run_exec(command: Vec<String>) -> Result<()> {
     if command.is_empty() {
         bail!("exec requires a command after `--`");
     }
     let vault = open_vault()?;
-    let scrubber = Scrubber::new(Config::load(), Some(vault), None, false)?;
+    let scrubber = Scrubber::new(load_config()?, Some(vault), None, false)?;
     let mut child = ChildCommand::new(&command[0])
         .args(&command[1..])
         .stdin(Stdio::inherit())
@@ -110,7 +133,8 @@ fn run_exec(command: Vec<String>) -> Result<()> {
         .context("child stderr unavailable")?;
 
     enum Msg {
-        Line { is_stderr: bool, line: String },
+        Line { is_stderr: bool, body: String, ending: String },
+        ReadError { is_stderr: bool, message: String },
         Done,
     }
     let (tx, rx) = std::sync::mpsc::channel::<Msg>();
@@ -118,18 +142,26 @@ fn run_exec(command: Vec<String>) -> Result<()> {
         let tx = tx.clone();
         std::thread::spawn(move || {
             let mut reader = reader;
-            let mut line = String::new();
+            let mut buf = Vec::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) => break,
                     Ok(_) => {
-                        while line.ends_with(['\n', '\r']) {
-                            line.pop();
-                        }
-                        if tx.send(Msg::Line { is_stderr, line: line.clone() }).is_err() {
+                        // Lossy conversion keeps the stream flowing when the
+                        // child emits non-UTF-8 bytes; read errors must not
+                        // masquerade as EOF.
+                        let (body, ending) = split_line_ending(&buf);
+                        if tx.send(Msg::Line { is_stderr, body, ending }).is_err() {
                             break;
                         }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Msg::ReadError {
+                            is_stderr,
+                            message: err.to_string(),
+                        });
+                        break;
                     }
                 }
             }
@@ -142,22 +174,49 @@ fn run_exec(command: Vec<String>) -> Result<()> {
 
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
+    let mut stdout_scrubber = LineScrubber::new(&scrubber);
+    let mut stderr_scrubber = LineScrubber::new(&scrubber);
     let mut done = 0usize;
+    let mut had_read_error = false;
     for msg in rx.iter() {
         match msg {
-            Msg::Line { is_stderr, line } => {
-                let scrubbed = scrubber.feed_line(&line)?;
-                if let Some(text) = scrubbed {
+            Msg::Line { is_stderr, body, ending } => {
+                let line_scrubber = if is_stderr {
+                    &mut stderr_scrubber
+                } else {
+                    &mut stdout_scrubber
+                };
+                if let Some(text) = line_scrubber.feed(&body)? {
                     let target: &mut dyn Write = if is_stderr { &mut err } else { &mut out };
-                    writeln!(target, "{text}")?;
+                    write!(target, "{text}{ending}")?;
                     target.flush()?;
                 }
+            }
+            Msg::ReadError { is_stderr, message } => {
+                had_read_error = true;
+                eprintln!(
+                    "piikill: failed to read child {}: {message}",
+                    if is_stderr { "stderr" } else { "stdout" }
+                );
             }
             Msg::Done => done += 1,
         }
     }
     if done < 2 {
         bail!("child output readers terminated early");
+    }
+
+    // End-of-stream: emit any unterminated PEM block instead of dropping it.
+    if let Some(text) = stdout_scrubber.flush()? {
+        writeln!(out, "{text}")?;
+        out.flush()?;
+    }
+    if let Some(text) = stderr_scrubber.flush()? {
+        writeln!(err, "{text}")?;
+        err.flush()?;
+    }
+    if had_read_error {
+        eprintln!("piikill: warning: some child output could not be read");
     }
 
     let status = child.wait().context("failed to wait for child")?;

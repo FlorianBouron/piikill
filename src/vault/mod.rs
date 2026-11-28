@@ -30,6 +30,7 @@ const NONCE_LEN: usize = 24;
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
 CREATE TABLE IF NOT EXISTS mappings (
     kind       TEXT    NOT NULL,
     raw_hash   BLOB    NOT NULL,
@@ -56,6 +57,12 @@ CREATE TABLE IF NOT EXISTS events (
 );
 "#;
 
+/// Enforces unique token identities so two processes can never map the same
+/// `[KIND_idx]` to different values. Applied separately so legacy databases
+/// with (historically impossible) duplicates can still open.
+const UNIQUE_IDX_SCHEMA: &str =
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_mappings_kind_idx ON mappings (kind, idx);";
+
 pub struct Vault {
     conn: Connection,
     key: Zeroizing<Vec<u8>>,
@@ -80,7 +87,10 @@ impl Vault {
             .map(PathBuf::from)
             .or_else(|| paths::data_dir().map(|d| d.join("vault.db")))
             .ok_or_else(|| VaultError::Key("cannot determine data directory".to_string()))?;
-        let key = key::load_or_create()?;
+        // A pre-existing vault must never be paired with a freshly generated
+        // key: without the original key its values are undecryptable.
+        let vault_exists = db_path.exists();
+        let key = key::load_or_create(vault_exists)?;
         Self::open_with_key(&db_path, key.as_slice(), ttl_hours)
     }
 
@@ -99,6 +109,10 @@ impl Vault {
         }
         let conn = Connection::open(db_path)?;
         conn.execute_batch(SCHEMA)?;
+        if conn.execute_batch(UNIQUE_IDX_SCHEMA).is_err() {
+            // Legacy database with duplicate (kind, idx) rows; keep going —
+            // the IMMEDIATE-transaction allocation below prevents new ones.
+        }
         Ok(Self {
             conn,
             key: Zeroizing::new(key.to_vec()),
@@ -112,10 +126,16 @@ impl Vault {
     /// Identical values always map to the same token while the TTL holds.
     /// Hot values are served from an in-memory cache to keep streaming scrubs
     /// free of per-occurrence SQL round trips.
+    ///
+    /// New mappings are allocated inside a single `BEGIN IMMEDIATE`
+    /// transaction (counter read + mapping insert + counter update), so
+    /// concurrent `piikill` processes can never assign the same
+    /// `[KIND_idx]` to different values.
     pub fn get_or_insert(&self, kind: &str, raw: &str) -> Result<String, VaultError> {
         let raw_hash = keyed_hash(&self.key, raw);
         let now = chrono::Utc::now().timestamp_millis();
         let cache_key = (kind.to_string(), raw_hash.clone());
+        let expires = now.saturating_add((self.ttl_hours as i64).saturating_mul(3_600_000));
 
         if let Some((token, expires)) = self.seen.borrow().get(&cache_key)
             && *expires > now
@@ -124,6 +144,31 @@ impl Vault {
             return Ok(token.clone());
         }
 
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(VaultError::Sqlite)?;
+        let outcome = self.allocate_token(kind, raw, &raw_hash, expires);
+        if outcome.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        let token = outcome?;
+        self.seen
+            .borrow_mut()
+            .insert(cache_key, (token.clone(), expires));
+        self.bump_stats(kind);
+        Ok(token)
+    }
+
+    /// Counter read + mapping insert + counter update, all inside the open
+    /// `BEGIN IMMEDIATE` transaction; commits before returning.
+    fn allocate_token(
+        &self,
+        kind: &str,
+        raw: &str,
+        raw_hash: &[u8],
+        expires: i64,
+    ) -> Result<String, VaultError> {
+        let now = chrono::Utc::now().timestamp_millis();
         let existing: Option<(String, i64)> = self
             .conn
             .query_row(
@@ -133,12 +178,9 @@ impl Vault {
             )
             .optional()?;
 
-        if let Some((token, expires)) = existing {
-            if expires > now {
-                self.seen
-                    .borrow_mut()
-                    .insert(cache_key, (token.clone(), expires));
-                self.bump_stats(kind);
+        if let Some((token, existing_expiry)) = existing {
+            if existing_expiry > now {
+                self.conn.execute_batch("COMMIT").map_err(VaultError::Sqlite)?;
                 return Ok(token);
             }
             self.conn.execute(
@@ -147,7 +189,6 @@ impl Vault {
             )?;
         }
 
-        let expires = now + (self.ttl_hours as i64) * 3_600_000;
         let next: i64 = self
             .conn
             .query_row("SELECT last FROM counters WHERE kind = ?1", params![kind], |row| {
@@ -158,20 +199,34 @@ impl Vault {
         let idx = next + 1;
         let token = format!("[{kind}_{idx}]");
         let raw_enc = self.encrypt(raw)?;
-        self.conn.execute(
-            "INSERT INTO mappings (kind, raw_hash, raw_enc, token, idx, created_at, expires_at)
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO mappings (kind, raw_hash, raw_enc, token, idx, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![kind, raw_hash, raw_enc, token, idx, now, expires],
         )?;
+        if inserted == 0 {
+            // Another process inserted this exact value between our cache
+            // lookup and the transaction; adopt its token.
+            let (token, existing_expiry): (String, i64) = self.conn.query_row(
+                "SELECT token, expires_at FROM mappings WHERE kind = ?1 AND raw_hash = ?2",
+                params![kind, raw_hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if existing_expiry > now {
+                self.conn.execute_batch("COMMIT").map_err(VaultError::Sqlite)?;
+                return Ok(token);
+            }
+            // Unreachable inside an IMMEDIATE transaction: the only conflict
+            // possible is the (kind, raw_hash) primary key, and an expired
+            // row was deleted above.
+            return Err(VaultError::Crypto);
+        }
         self.conn.execute(
             "INSERT INTO counters (kind, last) VALUES (?1, ?2)
              ON CONFLICT(kind) DO UPDATE SET last = ?2",
             params![kind, idx],
         )?;
-        self.seen
-            .borrow_mut()
-            .insert(cache_key, (token.clone(), expires));
-        self.bump_stats(kind);
+        self.conn.execute_batch("COMMIT").map_err(VaultError::Sqlite)?;
         Ok(token)
     }
 
@@ -193,13 +248,15 @@ impl Vault {
         }
     }
 
-    /// Decrypts and returns the raw value behind `[KIND_idx]`, if mapped.
+    /// Decrypts and returns the raw value behind `[KIND_idx]`, if mapped and
+    /// still within its TTL.
     pub fn lookup(&self, kind: &str, idx: u64) -> Result<Option<Zeroizing<String>>, VaultError> {
+        let now = chrono::Utc::now().timestamp_millis();
         let raw_enc: Option<Vec<u8>> = self
             .conn
             .query_row(
-                "SELECT raw_enc FROM mappings WHERE kind = ?1 AND idx = ?2",
-                params![kind, idx as i64],
+                "SELECT raw_enc FROM mappings WHERE kind = ?1 AND idx = ?2 AND expires_at > ?3",
+                params![kind, idx as i64, now],
                 |row| row.get(0),
             )
             .optional()?;
@@ -251,10 +308,13 @@ impl Vault {
     }
 
     /// Deletes every mapping. Returns the number of rows removed.
+    ///
+    /// The `counters` table is deliberately kept so token numbers keep
+    /// increasing across purges: a purged `[EMAIL_1]` in a previously saved
+    /// document must never be reissued for a different value.
     pub fn purge_all(&self) -> Result<usize, VaultError> {
         self.flush_stats();
         let n = self.conn.execute("DELETE FROM mappings", [])?;
-        self.conn.execute("DELETE FROM counters", [])?;
         Ok(n)
     }
 
@@ -315,8 +375,10 @@ fn keyed_hash(key: &[u8], raw: &str) -> Vec<u8> {
 }
 
 /// Replaces `[KIND_n]` tokens in `text` with their original values.
-/// Unmapped or non-pseudonymized tokens (e.g. `[REDACTED]`, `[EMAIL:a1b2c3]`)
-/// are left untouched.
+/// Unmapped, expired or non-pseudonymized tokens (e.g. `[REDACTED]`,
+/// `[EMAIL:a1b2c3]`) are left untouched. Token-shaped text that was already
+/// present in the scrub input (escaped as `⟦KIND_n⟧` during scrubbing) is
+/// unescaped back to its literal form.
 pub fn restore_text(vault: &Vault, text: &str) -> Result<String, VaultError> {
     let token_re = Regex::new(r"\[(?<label>[A-Z][A-Z0-9_]*)_(?<idx>[0-9]+)\]")
         .map_err(|e| VaultError::Key(e.to_string()))?;
@@ -328,10 +390,11 @@ pub fn restore_text(vault: &Vault, text: &str) -> Result<String, VaultError> {
             .name("label")
             .map(|m| m.as_str())
             .expect("label is a named group");
-        let idx: u64 = caps
-            .name("idx")
-            .and_then(|m| m.as_str().parse().ok())
-            .expect("idx matches [0-9]+");
+        // Tokens with oversized indices cannot exist in the vault; leave
+        // them unchanged instead of panicking on the u64 parse.
+        let Some(idx) = caps.name("idx").and_then(|m| m.as_str().parse::<u64>().ok()) else {
+            continue;
+        };
         match vault.lookup(label, idx)? {
             Some(raw) => {
                 out.push_str(&text[last..whole.start()]);
@@ -342,7 +405,19 @@ pub fn restore_text(vault: &Vault, text: &str) -> Result<String, VaultError> {
         }
     }
     out.push_str(&text[last..]);
-    Ok(out)
+    Ok(unescape_existing_tokens(&out))
+}
+
+/// Inverse of the scrubber's token escaping: `⟦EMAIL_1⟧` was literal
+/// `[EMAIL_1]` in the original input.
+fn unescape_existing_tokens(text: &str) -> String {
+    static ESCAPE_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let escape_re = ESCAPE_RE.get_or_init(|| {
+        Regex::new(r"⟦(?<label>[A-Z][A-Z0-9_]*)_(?<idx>[0-9]+)⟧").expect("valid escape regex")
+    });
+    escape_re
+        .replace_all(text, "[${label}_${idx}]")
+        .into_owned()
 }
 
 #[cfg(test)]
@@ -411,6 +486,9 @@ mod tests {
         vault.get_or_insert("EMAIL", "a@b.co").unwrap();
         assert_eq!(vault.purge_all().unwrap(), 1);
         assert!(vault.lookup("EMAIL", 1).unwrap().is_none());
+        // Counters are kept across purges so token numbers never repeat:
+        // a purged `[EMAIL_1]` must not be reissued for a new value.
+        assert_eq!(vault.get_or_insert("EMAIL", "c@d.co").unwrap(), "[EMAIL_2]");
 
         // ttl = 0 -> mapping expires immediately.
         let expired_vault =
@@ -422,17 +500,13 @@ mod tests {
     }
 
     #[test]
-    fn stats_and_events() {
-        let (_dir, vault) = temp_vault(24);
+    fn lookup_respects_expiry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = Vault::open_with_key(&dir.path().join("v.db"), &[7u8; 32], 0).unwrap();
         vault.get_or_insert("EMAIL", "a@b.co").unwrap();
-        vault.get_or_insert("EMAIL", "a@b.co").unwrap();
-        vault.get_or_insert("IP", "10.0.0.1").unwrap();
-        vault.record_event("scrub", "3 entities masked (stdin)").unwrap();
-        let stats = vault.stats().unwrap();
-        assert_eq!(stats[0], ("EMAIL".to_string(), 2));
-        assert_eq!(stats[1], ("IP".to_string(), 1));
-        assert_eq!(vault.event_count().unwrap(), 1);
-        assert_eq!(vault.history(10).unwrap().len(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // Even without a purge, expired mappings must not be restored.
+        assert!(vault.lookup("EMAIL", 1).unwrap().is_none());
     }
 
     #[test]
@@ -449,5 +523,57 @@ mod tests {
         // Unmapped tokens are left untouched.
         let unknown = restore_text(&vault, "nothing to see [JWT_9] here").unwrap();
         assert_eq!(unknown, "nothing to see [JWT_9] here");
+    }
+
+    #[test]
+    fn restore_leaves_oversized_indices_unchanged() {
+        let (_dir, vault) = temp_vault(24);
+        let input = "huge [EMAIL_99999999999999999999] token";
+        assert_eq!(restore_text(&vault, input).unwrap(), input);
+    }
+
+    #[test]
+    fn restore_unescapes_preexisting_tokens() {
+        let (_dir, vault) = temp_vault(24);
+        // Scrub output where the input already contained `[EMAIL_1]`:
+        // it was escaped as `⟦EMAIL_1⟧`, and the real email got `[EMAIL_1]`.
+        vault.get_or_insert("EMAIL", "alice@acme.com").unwrap();
+        let scrub_output = "⟦EMAIL_1⟧ [EMAIL_1]";
+        assert_eq!(
+            restore_text(&vault, scrub_output).unwrap(),
+            "[EMAIL_1] alice@acme.com"
+        );
+    }
+
+    #[test]
+    fn redact_and_hash_modes_count_stats() {
+        let (_dir, vault) = temp_vault(24);
+        let stats = {
+            let scrubber = crate::detector::Scrubber::new(
+                crate::config::Config::default(),
+                Some(vault),
+                Some(crate::config::GeneralMode::Redact),
+                false,
+            )
+            .unwrap();
+            scrubber.scrub_text("alice@acme.com 10.0.0.42").unwrap();
+            scrubber.vault().expect("vault attached").stats().unwrap()
+        };
+        assert!(stats.contains(&("EMAIL".to_string(), 1)), "{stats:?}");
+        assert!(stats.contains(&("IP".to_string(), 1)), "{stats:?}");
+    }
+
+    #[test]
+    fn stats_and_events() {
+        let (_dir, vault) = temp_vault(24);
+        vault.get_or_insert("EMAIL", "a@b.co").unwrap();
+        vault.get_or_insert("EMAIL", "a@b.co").unwrap();
+        vault.get_or_insert("IP", "10.0.0.1").unwrap();
+        vault.record_event("scrub", "3 entities masked (stdin)").unwrap();
+        let stats = vault.stats().unwrap();
+        assert_eq!(stats[0], ("EMAIL".to_string(), 2));
+        assert_eq!(stats[1], ("IP".to_string(), 1));
+        assert_eq!(vault.event_count().unwrap(), 1);
+        assert_eq!(vault.history(10).unwrap().len(), 1);
     }
 }

@@ -6,13 +6,20 @@ pub mod rules;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
 use crate::config::{Config, GeneralMode};
 use crate::vault::Vault;
 use rules::{Rule, RuleSet, Validator};
+
+/// Token labels reserved by built-in detectors; custom rules must not use
+/// them, or `restore`/detector toggles would act on the wrong tokens.
+const BUILTIN_LABELS: &[&str] = &[
+    "EMAIL", "IP", "PHONE", "CARD", "IBAN", "SSN", "USER", "SECRET", "JWT", "DB_URI",
+    "PRIVATE_KEY", "REDACTED",
+];
 
 /// Scrubs text with the detectors, allowlists and mode from `config`.
 ///
@@ -34,8 +41,6 @@ pub struct Scrubber {
     /// Fallback `(kind, raw) -> token` map when no vault is attached.
     seen: RefCell<HashMap<(String, String), String>>,
     masked: Cell<usize>,
-    /// Partial PEM block being buffered across streaming lines.
-    pem_buffer: RefCell<Option<String>>,
 }
 
 impl Scrubber {
@@ -47,15 +52,7 @@ impl Scrubber {
     ) -> Result<Self> {
         let mut custom_rules = Vec::new();
         for (name, pattern) in &config.custom_rules.rules {
-            let label: String = name
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
-                .collect();
-            let label = if label.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                format!("_{label}")
-            } else {
-                label
-            };
+            let label = validate_custom_name(name)?;
             let regex = Regex::new(pattern)
                 .map_err(|e| anyhow::anyhow!("invalid custom rule {name:?}: {e}"))?;
             custom_rules.push(Rule {
@@ -100,35 +97,35 @@ impl Scrubber {
             counters: RefCell::new(HashMap::new()),
             seen: RefCell::new(HashMap::new()),
             masked: Cell::new(0),
-            pem_buffer: RefCell::new(None),
         })
     }
 
-    /// Builds the `[USER_N]` rule for the current OS username / home dir.
+    /// Builds the `[USER_N]` rule for the current user's actual home
+    /// directory (works for `/Users/<name>`, `/home/<name>`, `/root`,
+    /// `/var/home/<name>`, `C:\Users\<name>`, ...).
     fn build_user_rule(config: &Config) -> Option<Rule> {
         let home = dirs::home_dir()?;
-        let username = home
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())?;
-        if username.is_empty()
-            || config
-                .allowlist
-                .paths
-                .contains(&home.to_string_lossy().into_owned())
-        {
+        let home_str = home.to_string_lossy().into_owned();
+        // A root-level or pathless home would match far too much.
+        if home.parent().is_none() || home_str.is_empty() {
             return None;
         }
+        if config.allowlist.paths.contains(&home_str) {
+            return None;
+        }
+        // Match the exact home directory followed by a path separator, any
+        // other non-word character, or end of line — so `/rootfs` never
+        // matches a home of `/root`. The delimiter (capture 2) is preserved.
         let pattern = format!(
-            r"(?:/Users/|/home/|[A-Za-z]:\\Users\\)({})",
-            regex::escape(&username)
+            r"(?i)({})([^0-9A-Za-z_]|$)",
+            regex::escape(&home_str)
         );
         let regex = Regex::new(&pattern).ok()?;
         Some(Rule {
             name: "USER".to_string(),
             regex,
             capture: Some(1),
-            // Only mask path segments that really are the current user.
-            validate: Validator::UserExact(username),
+            validate: Validator::Always,
         })
     }
 
@@ -147,7 +144,7 @@ impl Scrubber {
     }
 
     /// `true` when the detector group backing `rule_name` is enabled.
-    fn rule_enabled(&self, name: &str) -> bool {
+    pub fn detector_enabled(&self, name: &str) -> bool {
         let d = &self.config.detectors;
         match name {
             "EMAIL" => d.emails,
@@ -181,27 +178,43 @@ impl Scrubber {
                 if self.allow_ips.contains(&value.to_ascii_lowercase()) {
                     return false;
                 }
-                // Suppress version-like contexts: `v1.2.3.4`, `version = "10.0.1.2"`.
-                let before = &text[..match_start];
-                let prefix = before.trim_end_matches(|c: char| !c.is_alphanumeric());
-                let prefix = prefix.to_ascii_lowercase();
-                !(prefix.ends_with("version")
-                    || prefix.ends_with("vers")
-                    || prefix.ends_with("ver")
-                    || prefix.ends_with('v'))
-            }
-            "USER" => {
-                // The regex capture already restricts to the current user;
-                // also honor explicitly allowlisted paths.
-                !self
-                    .config
-                    .allowlist
-                    .paths
-                    .iter()
-                    .any(|p| text.contains(p.as_str()))
+                if value.contains(':') {
+                    // IPv6: reject candidates embedded inside a larger
+                    // identifier (e.g. `std::vec::Vec` yields `ec::`); real
+                    // addresses are delimited by non-identifier characters.
+                    !text[..match_start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric)
+                } else {
+                    // IPv4: suppress version-like contexts, but only when the
+                    // preceding word actually denotes a version
+                    // (`v1.2.3.4`, `version = "10.0.1.2"`) — not any word
+                    // that merely ends in `v`/`ver` (`dev`, `server`).
+                    let before = &text[..match_start];
+                    let trimmed = before.trim_end_matches(|c: char| !c.is_alphanumeric());
+                    let last_word: String = trimmed
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_alphanumeric())
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    let last_word = last_word.to_ascii_lowercase();
+                    !matches!(last_word.as_str(), "v" | "ver" | "version")
+                }
             }
             _ => true,
         }
+    }
+
+    /// Byte position of the next character boundary at or after `pos`.
+    fn next_boundary(text: &str, pos: usize) -> usize {
+        if pos >= text.len() {
+            return text.len();
+        }
+        pos + text[pos..].chars().next().map_or(1, char::len_utf8)
     }
 
     /// Applies one rule to `text`, replacing every allowed match with a token.
@@ -210,7 +223,7 @@ impl Scrubber {
     /// must not swallow an overlapping valid match (e.g. a greedy phone
     /// candidate in front of a real credit-card number).
     fn apply_rule(&self, rule: &Rule, text: &mut String) -> Result<()> {
-        if !self.rule_enabled(&rule.name) {
+        if !self.detector_enabled(&rule.name) {
             return Ok(());
         }
         let mut out = String::with_capacity(text.len());
@@ -232,7 +245,9 @@ impl Scrubber {
                 replaced = true;
                 pos = span.end();
             } else {
-                pos = whole.start() + 1;
+                // Advance by a whole character: a mid-codepoint position
+                // would make `captures_at` panic.
+                pos = Self::next_boundary(text, whole.start());
             }
         }
         if replaced {
@@ -249,8 +264,16 @@ impl Scrubber {
             return Ok(format!("\u{ab}{kind}:{raw}\u{bb}"));
         }
         match self.mode {
-            GeneralMode::Redact => Ok("[REDACTED]".to_string()),
+            GeneralMode::Redact => {
+                if let Some(vault) = &self.vault {
+                    vault.bump_stats(kind);
+                }
+                Ok("[REDACTED]".to_string())
+            }
             GeneralMode::Hash => {
+                if let Some(vault) = &self.vault {
+                    vault.bump_stats(kind);
+                }
                 let digest = Sha256::digest(raw.as_bytes());
                 let hex: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
                 Ok(format!("[{kind}:{hex}]"))
@@ -274,15 +297,72 @@ impl Scrubber {
         }
     }
 
+    /// Collects custom-rule match spans over the original text.
+    ///
+    /// Spans are resolved for overlaps *before* tokens are inserted, so one
+    /// custom rule's token can never be re-matched by another custom rule
+    /// (which would produce nested `[[BETA_1]_1]` tokens).
+    fn collect_custom_spans(&self, text: &str) -> Result<Vec<PendingSpan>> {
+        let mut spans = Vec::new();
+        for rule in &self.custom_rules {
+            if !self.detector_enabled(&rule.name) {
+                continue;
+            }
+            let mut pos = 0usize;
+            while let Some(caps) = rule.regex.captures_at(text, pos) {
+                let whole = caps.get(0).expect("capture 0");
+                let span = rule.capture.and_then(|i| caps.get(i)).unwrap_or(whole);
+                let value = span.as_str();
+                if !value.is_empty()
+                    && rule.validate.validate(value)
+                    && self.allow(&rule.name, value, text, whole.start())
+                {
+                    spans.push(PendingSpan {
+                        start: span.start(),
+                        end: span.end(),
+                        name: rule.name.clone(),
+                        value: value.to_string(),
+                    });
+                    pos = span.end();
+                } else {
+                    pos = Self::next_boundary(text, whole.start());
+                }
+            }
+        }
+        Ok(spans)
+    }
+
     /// Scrubs one line (no PEM block buffering).
     fn scrub_line(&self, line: &str) -> Result<String> {
         if self.is_line_ignored(line) {
             return Ok(line.to_string());
         }
         let mut text = line.to_string();
-        // Custom rules win over built-ins.
-        for rule in &self.custom_rules {
-            self.apply_rule(rule, &mut text)?;
+        // Custom rules win over built-ins and never nest into each other.
+        let pending = self.collect_custom_spans(&text)?;
+        if !pending.is_empty() {
+            // Leftmost match wins; stable sort preserves config order for
+            // equal starts.
+            let mut sorted = pending;
+            sorted.sort_by_key(|span| span.start);
+            let mut picked: Vec<&PendingSpan> = Vec::new();
+            let mut last_end = 0usize;
+            for span in &sorted {
+                if span.start >= last_end {
+                    last_end = span.end;
+                    picked.push(span);
+                }
+            }
+            let mut out = String::with_capacity(text.len());
+            let mut last = 0usize;
+            for span in picked {
+                let token = self.token_for(&span.name, &span.value)?;
+                out.push_str(&text[last..span.start]);
+                out.push_str(&token);
+                last = span.end;
+            }
+            out.push_str(&text[last..]);
+            text = out;
         }
         for ri in self.candidate_rules(&text) {
             let rule: &Rule = &rules::rules().rules[ri];
@@ -294,18 +374,29 @@ impl Scrubber {
         Ok(text)
     }
 
-    /// Scrubs a complete text blob (PEM blocks first, then line rules).
+    /// Scrubs a complete text blob (escaping, PEM blocks, then line rules).
     pub fn scrub_text(&self, text: &str) -> Result<String> {
-        // Pass 1: multi-line PEM blocks.
-        let mut with_pem = String::with_capacity(text.len());
+        // Escape token-shaped text already present in the input so `restore`
+        // can tell it apart from the tokens this run emits. Dry runs emit no
+        // tokens, so they leave the input untouched.
+        let escaped = if self.dry_run {
+            text.to_string()
+        } else {
+            escape_existing_tokens(text)
+        };
+
+        // Pass 1: multi-line PEM blocks (honors the secrets toggle).
+        let mut with_pem = String::with_capacity(escaped.len());
         let mut last = 0usize;
-        for m in rules::pem_regex().find_iter(text) {
-            let token = self.token_for("PRIVATE_KEY", m.as_str())?;
-            with_pem.push_str(&text[last..m.start()]);
-            with_pem.push_str(&token);
-            last = m.end();
+        if self.detector_enabled("PRIVATE_KEY") {
+            for m in rules::pem_regex().find_iter(&escaped) {
+                let token = self.token_for("PRIVATE_KEY", m.as_str())?;
+                with_pem.push_str(&escaped[last..m.start()]);
+                with_pem.push_str(&token);
+                last = m.end();
+            }
         }
-        with_pem.push_str(&text[last..]);
+        with_pem.push_str(&escaped[last..]);
 
         // Pass 2: per-line detectors, preserving original line endings.
         let mut out = String::with_capacity(with_pem.len());
@@ -322,32 +413,96 @@ impl Scrubber {
         }
         Ok(out)
     }
+}
 
-    /// Streams one output line; returns `None` while buffering a PEM block.
-    pub fn feed_line(&self, line: &str) -> Result<Option<String>> {
-        let mut buffer = self.pem_buffer.borrow_mut();
-        if let Some(buf) = buffer.as_mut() {
+/// A match collected by [`Scrubber::collect_custom_spans`], tokenized only
+/// after overlap resolution.
+struct PendingSpan {
+    start: usize,
+    end: usize,
+    name: String,
+    value: String,
+}
+
+/// Escapes token-shaped text (`[EMAIL_1]`) already present in the input by
+/// wrapping it in `⟦ ⟧` markers; `vault::restore_text` unescapes them back to
+/// the literal text.
+fn escape_existing_tokens(text: &str) -> String {
+    static TOKEN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let token_re = TOKEN_RE.get_or_init(|| {
+        Regex::new(r"\[(?<label>[A-Z][A-Z0-9_]*)_(?<idx>[0-9]+)\]").expect("valid token regex")
+    });
+    token_re
+        .replace_all(text, "⟦${label}_${idx}⟧")
+        .into_owned()
+}
+
+/// Line-oriented wrapper around [`Scrubber`] for streaming a child's output.
+///
+/// Each stream (stdout/stderr) gets its own `LineScrubber` so PEM blocks on
+/// one stream never swallow lines from the other. At end-of-stream, call
+/// [`LineScrubber::flush`] to safely emit any unterminated PEM block.
+pub struct LineScrubber<'a> {
+    scrubber: &'a Scrubber,
+    pem: Option<String>,
+}
+
+impl<'a> LineScrubber<'a> {
+    pub fn new(scrubber: &'a Scrubber) -> Self {
+        Self { scrubber, pem: None }
+    }
+
+    /// Feeds one line (without its line ending); returns `None` while
+    /// buffering a PEM block.
+    pub fn feed(&mut self, line: &str) -> Result<Option<String>> {
+        if let Some(buf) = self.pem.as_mut() {
             buf.push('\n');
             buf.push_str(line);
             if line.contains("-----END") && line.contains("PRIVATE KEY") {
-                let block = buf.clone();
-                *buffer = None;
-                drop(buffer);
-                return Ok(Some(self.token_for("PRIVATE_KEY", &block)?));
+                let block = self.pem.take().expect("buffer checked above");
+                return Ok(Some(self.scrubber.scrub_text(&block)?));
             }
             return Ok(None);
         }
-        drop(buffer);
-        if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+        if self.scrubber.detector_enabled("PRIVATE_KEY")
+            && line.contains("-----BEGIN")
+            && line.contains("PRIVATE KEY")
+        {
             if rules::pem_regex().is_match(line) {
                 // BEGIN and END on the same line: scrub it as one unit.
-                return Ok(Some(self.scrub_text(line)?));
+                return Ok(Some(self.scrubber.scrub_text(line)?));
             }
-            *self.pem_buffer.borrow_mut() = Some(line.to_string());
+            self.pem = Some(line.to_string());
             return Ok(None);
         }
-        Ok(Some(self.scrub_line(line)?))
+        Ok(Some(self.scrubber.scrub_text(line)?))
     }
+
+    /// Emits any still-buffered PEM block at end-of-stream. An unterminated
+    /// block is scrubbed line-by-line instead of being dropped.
+    pub fn flush(&mut self) -> Result<Option<String>> {
+        match self.pem.take() {
+            Some(block) => Ok(Some(self.scrubber.scrub_text(&block)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Validates a custom rule name: `restore` and the detector toggles require
+/// `[A-Za-z][A-Za-z0-9_]*` labels, and built-in token labels are reserved.
+fn validate_custom_name(name: &str) -> anyhow::Result<String> {
+    let valid = !name.is_empty()
+        && name.len() <= 64
+        && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid {
+        bail!("invalid custom rule name {name:?}: must match [A-Za-z][A-Za-z0-9_]* (max 64 chars)");
+    }
+    let label = name.to_ascii_uppercase();
+    if BUILTIN_LABELS.contains(&label.as_str()) {
+        bail!("custom rule name {name:?} collides with the built-in {label} token label");
+    }
+    Ok(label)
 }
 
 #[cfg(test)]
@@ -525,25 +680,120 @@ mod tests {
     #[test]
     fn feed_line_buffers_pem_across_lines() {
         let s = Scrubber::new(Config::default(), None, None, false).expect("scrubber");
-        assert_eq!(
-            s.feed_line("-----BEGIN PRIVATE KEY-----").expect("feed"),
-            None
-        );
-        assert_eq!(s.feed_line("MIIEowIBAAKCAQEA").expect("feed"), None);
-        let token = s.feed_line("-----END PRIVATE KEY-----").expect("feed");
+        let mut ls = LineScrubber::new(&s);
+        assert_eq!(ls.feed("-----BEGIN PRIVATE KEY-----").expect("feed"), None);
+        assert_eq!(ls.feed("MIIEowIBAAKCAQEA").expect("feed"), None);
+        let token = ls.feed("-----END PRIVATE KEY-----").expect("feed");
         assert_eq!(token.as_deref(), Some("[PRIVATE_KEY_1]"));
-        let next = s.feed_line("alice@acme.com").expect("feed");
+        let next = ls.feed("alice@acme.com").expect("feed");
         assert_eq!(next.as_deref(), Some("[EMAIL_1]"));
     }
 
     #[test]
     fn feed_line_handles_inline_pem() {
         let s = Scrubber::new(Config::default(), None, None, false).expect("scrubber");
-        let out = s
-            .feed_line("key -----BEGIN RSA PRIVATE KEY-----abc-----END RSA PRIVATE KEY----- end")
+        let mut ls = LineScrubber::new(&s);
+        let out = ls
+            .feed("key -----BEGIN RSA PRIVATE KEY-----abc-----END RSA PRIVATE KEY----- end")
             .expect("feed")
             .expect("some");
         assert!(out.contains("[PRIVATE_KEY_1]"), "{out}");
+    }
+
+    #[test]
+    fn feed_flushes_unterminated_pem_at_eof() {
+        let s = Scrubber::new(Config::default(), None, None, false).expect("scrubber");
+        let mut ls = LineScrubber::new(&s);
+        assert_eq!(ls.feed("-----BEGIN PRIVATE KEY-----").expect("feed"), None);
+        // A truncated key must not discard the buffered lines.
+        let flushed = ls.flush().expect("flush").expect("some");
+        assert!(flushed.contains("MIIEow") || flushed.contains("BEGIN"), "{flushed}");
+        // Subsequent lines scrub normally after the flush.
+        let next = ls.feed("alice@acme.com").expect("feed");
+        assert_eq!(next.as_deref(), Some("[EMAIL_1]"));
+    }
+
+    #[test]
+    fn pem_toggle_disables_private_key_detection() {
+        let mut config = Config::default();
+        config.detectors.secrets_and_keys = false;
+        let out = scrub(
+            &config,
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
+        );
+        assert!(out.contains("PRIVATE KEY"), "{out}");
+        assert!(!out.contains("[PRIVATE_KEY_1]"), "{out}");
+    }
+
+    #[test]
+    fn existing_token_text_is_escaped_and_restorable() {
+        let out = scrub(&Config::default(), "[EMAIL_1] alice@acme.com");
+        assert!(out.contains("⟦EMAIL_1⟧"), "{out}");
+        assert!(out.contains("[EMAIL_1]"), "{out}");
+        assert_eq!(out.matches("[EMAIL_1]").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn dry_run_does_not_escape_tokens() {
+        let s = Scrubber::new(Config::default(), None, None, true).expect("scrubber");
+        let out = s.scrub_text("[EMAIL_1] alice@acme.com").expect("scrub");
+        assert!(out.contains("[EMAIL_1]") && out.contains("alice@acme.com"), "{out}");
+        assert!(!out.contains('⟦'), "{out}");
+    }
+
+    #[test]
+    fn version_words_are_matched_exactly() {
+        // Whole-word version annotations suppress masking...
+        assert_eq!(scrub(&Config::default(), "v10.0.0.42"), "v10.0.0.42");
+        assert_eq!(scrub(&Config::default(), "\"version\": \"10.0.1.2\","), "\"version\": \"10.0.1.2\",");
+        // ...but words that merely end in `v`/`ver` do not.
+        assert!(scrub(&Config::default(), "dev 10.0.0.42").contains("[IP_1]"));
+        assert!(scrub(&Config::default(), "env=10.0.0.42").contains("[IP_1]"));
+        assert!(scrub(&Config::default(), "server: 10.0.0.42").contains("[IP_1]"));
+    }
+
+    #[test]
+    fn ipv6_short_forms_and_boundaries() {
+        // Valid addresses not in the allowlist are masked...
+        assert!(scrub(&Config::default(), "addr fd::1").contains("[IP_1]"));
+        assert!(scrub(&Config::default(), "1:2:3:4:5:6::7").contains("[IP_1]"));
+        // ...but Rust-style `::` paths embedded in identifiers are not.
+        assert_eq!(scrub(&Config::default(), "std::vec::Vec::new();"), "std::vec::Vec::new();");
+        assert_eq!(scrub(&Config::default(), "use foo::bar::Baz;"), "use foo::bar::Baz;");
+    }
+
+    #[test]
+    fn custom_rules_never_nest_tokens() {
+        let mut config = Config::default();
+        config
+            .custom_rules
+            .rules
+            .insert("alpha".to_string(), "foo".to_string());
+        config
+            .custom_rules
+            .rules
+            .insert("beta".to_string(), "ALPHA".to_string());
+        // Sequential application would match `ALPHA` inside `[ALPHA_1]` and
+        // produce `[[BETA_1]_1]`; the single pass must not.
+        let out = scrub(&config, "foo");
+        assert_eq!(out, "[ALPHA_1]");
+    }
+
+    #[test]
+    fn custom_rule_names_are_validated() {
+        let mut config = Config::default();
+        config
+            .custom_rules
+            .rules
+            .insert("2fa".to_string(), "TOTP-[0-9]{6}".to_string());
+        assert!(Scrubber::new(config, None, None, false).is_err());
+
+        let mut config = Config::default();
+        config
+            .custom_rules
+            .rules
+            .insert("email".to_string(), "foo".to_string());
+        assert!(Scrubber::new(config, None, None, false).is_err());
     }
 
     #[test]
