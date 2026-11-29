@@ -101,6 +101,28 @@ pub struct CustomRules {
     pub rules: std::collections::BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rewrite {
+    /// Commands whose first word matches are never wrapped into
+    /// `piikill exec` by `piikill rewrite` (shell builtins and no-ops).
+    pub skip_commands: Vec<String>,
+    /// Regexes; a command matching any of them is never wrapped.
+    pub skip_patterns: Vec<String>,
+}
+
+impl Default for Rewrite {
+    fn default() -> Self {
+        Self {
+            skip_commands: ["cd", "pwd", "exit", "export", "source", "alias", "unset"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            skip_patterns: Vec::new(),
+        }
+    }
+}
+
 /// Top-level config matching Section 5 of the PRD.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -109,6 +131,7 @@ pub struct Config {
     pub detectors: Detectors,
     pub allowlist: Allowlist,
     pub custom_rules: CustomRules,
+    pub rewrite: Rewrite,
 }
 
 impl Config {
@@ -192,6 +215,27 @@ mod tests {
             config.custom_rules.rules.get("customer_id").map(String::as_str),
             Some("CUST-[0-9]{6}")
         );
+    }
+
+    #[test]
+    fn parses_rewrite_section() {
+        let config = Config::parse(
+            r#"
+            [rewrite]
+            skip_commands = ["cd"]
+            skip_patterns = ["^docker .*$"]
+        "#,
+        )
+        .expect("rewrite section parses");
+        assert_eq!(config.rewrite.skip_commands, vec!["cd".to_string()]);
+        assert_eq!(config.rewrite.skip_patterns, vec!["^docker .*$".to_string()]);
+    }
+
+    #[test]
+    fn rewrite_defaults_include_shell_builtins() {
+        let config = Config::default();
+        assert!(config.rewrite.skip_commands.contains(&"cd".to_string()));
+        assert!(config.rewrite.skip_commands.contains(&"export".to_string()));
     }
 
     #[test]

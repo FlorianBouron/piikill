@@ -1,18 +1,21 @@
 //! `piikill` — scrub and reversibly pseudonymize PII and secrets before they
 //! reach LLMs. Phase 1: `scrub`, `exec`, `restore`, `stats`, `purge`.
 
+mod agents;
 mod cli;
 mod config;
 mod detector;
 mod paths;
+mod rewrite;
 mod vault;
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::process::{Command as ChildCommand, Stdio};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 
+use crate::agents::AgentKind;
 use crate::cli::{Cli, Command, Mode};
 use crate::config::{Config, GeneralMode};
 use crate::detector::{LineScrubber, Scrubber};
@@ -33,7 +36,139 @@ fn run(cli: Cli) -> Result<()> {
         Command::Restore { file } => run_restore(file),
         Command::Stats { history, json } => run_stats(history, json),
         Command::Purge { expired } => run_purge(expired),
+        Command::Init {
+            global,
+            codex,
+            opencode,
+            agent,
+            all,
+            show,
+            uninstall,
+        } => run_init(InitArgs {
+            global,
+            codex,
+            opencode,
+            agent,
+            all,
+            show,
+            uninstall,
+        }),
+        Command::Rewrite { command } => run_rewrite(command),
     }
+}
+
+/// Agent selection for `init`.
+struct InitArgs {
+    global: bool,
+    codex: bool,
+    opencode: bool,
+    agent: Vec<AgentKind>,
+    all: bool,
+    show: bool,
+    uninstall: bool,
+}
+
+impl InitArgs {
+    fn selected(&self) -> Vec<AgentKind> {
+        if self.all {
+            return AgentKind::ALL.to_vec();
+        }
+        let mut kinds = vec![AgentKind::Claude];
+        if self.codex {
+            kinds.push(AgentKind::Codex);
+        }
+        if self.opencode {
+            kinds.push(AgentKind::Opencode);
+        }
+        for kind in &self.agent {
+            if !kinds.contains(kind) {
+                kinds.push(*kind);
+            }
+        }
+        kinds
+    }
+}
+
+fn run_init(args: InitArgs) -> Result<()> {
+    let home = agents::resolve_home()?;
+    let project = agents::project_dir();
+    let scope = args.global;
+
+    if args.show {
+        println!("piikill agent integrations ({} scope):", if scope { "global" } else { "project" });
+        for kind in AgentKind::ALL {
+            let status = agents::status(*kind, &home, &project, scope);
+            println!("{}", status.render(kind.label()));
+        }
+        return Ok(());
+    }
+
+    let action = if args.uninstall { "uninstall" } else { "install" };
+    let mut touched = false;
+    for kind in args.selected() {
+        let summary = if args.uninstall {
+            agents::uninstall(kind, &home, &project, scope)?
+        } else {
+            agents::install(kind, &home, &project, scope)?
+        };
+        touched = true;
+        println!("{action} {summary}");
+    }
+    if !touched {
+        bail!("init: no agents selected");
+    }
+    if !args.uninstall {
+        println!(
+            "\npiikill is wired up. Restart your agent session so it picks up the new \
+             configuration, then run `piikill init --show` to verify."
+        );
+    }
+    Ok(())
+}
+
+fn run_rewrite(args: Vec<String>) -> Result<()> {
+    let config = load_config()?;
+    if !args.is_empty() {
+        // Argv mode: print the (possibly rewritten) command for the caller.
+        let raw = if args.len() == 1 {
+            args[0].clone()
+        } else {
+            args.iter()
+                .map(|arg| rewrite::shell_quote(arg))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let rewritten = match rewrite::decide_argv(&args, &config) {
+            rewrite::Decision::Wrap(command) => command,
+            rewrite::Decision::Keep => raw,
+        };
+        println!("{rewritten}");
+        return Ok(());
+    }
+    // Hook mode: read a PreToolUse payload from stdin; fail open on anything
+    // unexpected so a malformed payload never blocks the agent.
+    if std::io::stdin().is_terminal() {
+        bail!(
+            "rewrite: pass a command as arguments (e.g. `piikill rewrite git log -p`), \
+             or pipe a PreToolUse hook payload to stdin"
+        );
+    }
+    let mut payload = String::new();
+    std::io::stdin()
+        .read_to_string(&mut payload)
+        .context("failed to read hook payload from stdin")?;
+    let payload = payload.trim();
+    if payload.is_empty() {
+        return Ok(());
+    }
+    let parsed: serde_json::Value = match serde_json::from_str(payload) {
+        Ok(value) => value,
+        Err(_) => return Ok(()),
+    };
+    if let Some(response) = rewrite::rewrite_hook_payload(&parsed, &config) {
+        println!("{response}");
+    }
+    Ok(())
 }
 
 fn load_config() -> Result<Config> {

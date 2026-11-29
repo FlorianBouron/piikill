@@ -40,6 +40,58 @@ piikill stats [--history] [--json]
 piikill purge [--expired]
 ```
 
+## Agent hooks (Phase 2)
+
+Wire `piikill` into your coding agents so their shell commands and tool outputs are
+scrubbed automatically:
+
+```sh
+piikill init                 # project-scoped Claude Code hooks (.claude/settings.json + PIIKILL.md + CLAUDE.md)
+piikill init -g              # global (~/.claude)
+piikill init --codex --opencode --agent cursor --agent antigravity --agent gemini
+piikill init --all -g        # every supported agent, global scope
+piikill init --show          # installed/missing status across all agents
+piikill init --uninstall     # remove exactly what init added
+```
+
+What gets installed:
+
+| Agent | Files |
+|---|---|
+| Claude Code | `PreToolUse` hook on `Bash` (`piikill rewrite`) in `settings.json`, `PIIKILL.md` instructions, `@PIIKILL.md` reference in `CLAUDE.md` |
+| Codex CLI | usage rules in `AGENTS.md` + `PIIKILL.md` (`~/.codex/` globally, project root locally) |
+| OpenCode | TypeScript plugin (`plugins/piikill.ts`) piping tool output through `piikill scrub` |
+| Cursor | `.cursor/rules/piikill.mdc` |
+| Antigravity / Gemini | `GEMINI.md` block + project-scoped `.agents/rules/antigravity-piikill-rules.md` |
+
+Everything is idempotent and reversible: markdown injections are wrapped in
+`<!-- piikill:start -->` / `<!-- piikill:end -->` markers, `settings.json` patches
+preserve foreign keys, and `--uninstall` removes only piikill-owned pieces.
+
+### `piikill rewrite`
+
+The hook helper. In argv mode it prints the scrubbed equivalent of a command:
+
+```sh
+piikill rewrite git push origin main   # -> piikill exec -- git push origin main
+piikill rewrite touch 'a b'           # -> piikill exec -- touch 'a b'
+piikill rewrite 'for i in 1 2; do echo $i; done'
+# -> piikill exec -- bash -c 'for i in 1 2; do echo $i; done'
+```
+
+Shell builtins and compound commands are wrapped under `bash -c`; `cd`/`pwd`-style
+commands (`[rewrite].skip_commands`) pass through, as does anything when
+`PIIKILL_RAW=1` is set — the escape hatch for when you need unsanitized output.
+
+In hook mode (no arguments) it reads a Claude Code `PreToolUse` payload from stdin
+and emits the hook response with `updatedInput.command` rewritten; unknown payloads
+fail open so the agent is never blocked.
+
+### Composability with RTK
+
+When both are installed, `piikill` wraps `rtk` (`piikill exec -- rtk git log`): token
+compression happens first, then PII scrubbing sanitizes the compressed output.
+
 ## What gets masked
 
 - **Emails** → `[EMAIL_N]`, **IPv4/IPv6** → `[IP_N]`, **phones** (E.164/international) → `[PHONE_N]`
@@ -79,6 +131,10 @@ regex_ignore = ["^[0-9a-f]{40}$"]
 
 [custom_rules]
 customer_id = "CUST-[0-9]{6}"
+
+[rewrite]
+skip_commands = ["cd", "pwd", "exit", "export", "source", "alias", "unset"]
+skip_patterns = []
 ```
 
 ## Vault & security
@@ -100,7 +156,7 @@ Typical hook-sized inputs add a few milliseconds of overhead.
 
 ## Roadmap
 
-- Phase 2: `piikill init` / `piikill rewrite` — agent hook integration (Claude Code,
+- Phase 2: ✅ `piikill init` / `piikill rewrite` — agent hook integration (Claude Code,
   Codex CLI, OpenCode, Antigravity/Gemini, Cursor).
 - Phase 3: optional local NER tier (`--deep`) for persons, addresses, organizations.
 
