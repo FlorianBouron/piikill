@@ -1,0 +1,93 @@
+name: release
+
+# Tag-triggered only: never runs on PRs or pushes. Pushing `vX.Y.Z` builds
+# per-platform binaries and publishes a GitHub Release with checksums
+# (same distribution model as rtk). Public repo => standard runners are free.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macOS: one runner cross-compiles both Apple targets.
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            tool: cargo
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            tool: cargo
+          # Linux musl: static binaries, C code (bundled SQLite) built via zig.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            tool: cargo-zigbuild
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            tool: cargo-zigbuild
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install zig build backend (Linux musl)
+        if: runner.os == 'Linux'
+        run: pip3 install cargo-zigbuild
+
+      - name: Build
+        run: |
+          if [ "${{ matrix.tool }}" = "cargo-zigbuild" ]; then
+            cargo zigbuild --release --target ${{ matrix.target }}
+          else
+            cargo build --release --target ${{ matrix.target }}
+          fi
+
+      - name: Package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          DIR="piikill-${VERSION}-${{ matrix.target }}"
+          mkdir -p "dist/${DIR}"
+          cp "target/${{ matrix.target }}/release/piikill" "dist/${DIR}/"
+          cp README.md "dist/${DIR}/"
+          tar -czf "dist/${DIR}.tar.gz" -C dist "${DIR}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd dist && sha256sum *.tar.gz > checksums.txt
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes dist/*
