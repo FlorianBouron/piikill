@@ -125,7 +125,7 @@ fn has_command_substitution(command: &str) -> bool {
                     escaped = true;
                 } else if c == '"' {
                     quote = None;
-                } else if c == '$' && chars.get(i + 1) == Some(&'(') {
+                } else if c == '`' || (c == '$' && chars.get(i + 1) == Some(&'(')) {
                     return true;
                 }
                 continue;
@@ -141,7 +141,7 @@ fn has_command_substitution(command: &str) -> bool {
             quote = Some(c);
             continue;
         }
-        if (c == '$' || c == '<' || c == '>') && chars.get(i + 1) == Some(&'(') {
+        if c == '`' || ((c == '$' || c == '<' || c == '>') && chars.get(i + 1) == Some(&'(')) {
             return true;
         }
     }
@@ -329,6 +329,7 @@ mod tests {
         assert_eq!(decide("cd ~/my-repo", &config()), Decision::Keep);
         assert_eq!(decide("pwd 'ordinary path'", &config()), Decision::Keep);
         assert_eq!(decide("pwd '$(cat .env)'", &config()), Decision::Keep);
+        assert_eq!(decide("pwd '`cat .env`'", &config()), Decision::Keep);
         assert_eq!(decide("pwd", &config()), Decision::Keep);
         assert_eq!(decide("piikill exec -- git log", &config()), Decision::Keep);
         assert_eq!(decide("piikill scrub", &config()), Decision::Keep);
@@ -348,6 +349,15 @@ mod tests {
             decide("pwd <(cat .env)", &config()),
             Decision::Wrap(_)
         ));
+        assert!(matches!(
+            decide("pwd \"`cat .env >&2`\"", &config()),
+            Decision::Wrap(_)
+        ));
+        let payload = json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "pwd \"$(cat .env >&2)\"" }
+        });
+        assert!(rewrite_hook_payload(&payload, &config()).is_some());
     }
 
     #[test]
