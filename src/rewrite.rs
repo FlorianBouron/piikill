@@ -100,6 +100,54 @@ fn has_command_chain(command: &str) -> bool {
     false
 }
 
+/// Detects shell constructs that execute another command. Command
+/// substitutions remain active inside double quotes, while process
+/// substitutions are recognized only outside quotes.
+fn has_command_substitution(command: &str) -> bool {
+    let chars = command.chars().collect::<Vec<_>>();
+    let mut quote = None;
+    let mut escaped = false;
+
+    for (i, &c) in chars.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+                continue;
+            }
+            Some('"') => {
+                if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    quote = None;
+                } else if c == '$' && chars.get(i + 1) == Some(&'(') {
+                    return true;
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            continue;
+        }
+        if (c == '$' || c == '<' || c == '>') && chars.get(i + 1) == Some(&'(') {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_builtin(program: &str) -> bool {
     BUILTINS.contains(&program)
 }
@@ -147,6 +195,7 @@ pub fn decide(raw_command: &str, config: &Config) -> Decision {
     let program = command.split_whitespace().next().unwrap_or_default();
     let compound = is_compound(command);
     if !has_command_chain(command)
+        && !has_command_substitution(command)
         && (program == "piikill" || config.rewrite.skip_commands.iter().any(|c| c == program))
     {
         return Decision::Keep;
@@ -278,6 +327,8 @@ mod tests {
         assert_eq!(decide("cd /tmp", &config()), Decision::Keep);
         assert_eq!(decide("cd '/tmp/my repo'", &config()), Decision::Keep);
         assert_eq!(decide("cd ~/my-repo", &config()), Decision::Keep);
+        assert_eq!(decide("pwd 'ordinary path'", &config()), Decision::Keep);
+        assert_eq!(decide("pwd '$(cat .env)'", &config()), Decision::Keep);
         assert_eq!(decide("pwd", &config()), Decision::Keep);
         assert_eq!(decide("piikill exec -- git log", &config()), Decision::Keep);
         assert_eq!(decide("piikill scrub", &config()), Decision::Keep);
@@ -287,6 +338,14 @@ mod tests {
         ));
         assert!(matches!(
             decide("piikill scrub && cat .env", &config()),
+            Decision::Wrap(_)
+        ));
+        assert!(matches!(
+            decide("pwd \"$(cat .env >&2)\"", &config()),
+            Decision::Wrap(_)
+        ));
+        assert!(matches!(
+            decide("pwd <(cat .env)", &config()),
             Decision::Wrap(_)
         ));
     }
