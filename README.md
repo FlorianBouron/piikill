@@ -10,7 +10,22 @@ no network calls, ever.
 
 ## Install
 
+**macOS & Linux (prebuilt binaries)** — download a `tar.gz` from
+[Releases](https://github.com/FlorianBouron/piikill/releases), extract, and put
+`piikill` on your `PATH`:
+
 ```sh
+VERSION=0.1.0 TARGET=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+curl -LO "https://github.com/FlorianBouron/piikill/releases/download/v${VERSION}/piikill-${VERSION}-${TARGET}.tar.gz"
+tar -xzf "piikill-${VERSION}-${TARGET}.tar.gz"
+sudo mv "piikill-${VERSION}-${TARGET}/piikill" /usr/local/bin/
+```
+
+**From source:**
+
+```sh
+cargo install --git https://github.com/FlorianBouron/piikill
+# or, from a clone:
 cargo install --path .
 ```
 
